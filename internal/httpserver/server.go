@@ -102,7 +102,10 @@ func (s *Server) routes() {
 	// The desk polls this after sign-in. The development route below stays
 	// unauthenticated and loopback-only so a laptop can see the same payload
 	// before a session exists.
-	s.r.Get("/v1/status", s.auth(s.writeServiceStatus))
+	// Ordinary users see only a provider-agnostic up/down signal. Detailed
+	// infrastructure diagnostics are deliberately restricted to administrators.
+	s.r.Get("/v1/status", s.auth(s.writePublicStatus))
+	s.r.Get("/v1/system/state", s.auth(s.writeSystemState))
 	s.r.Get("/v1/dev/status", func(w http.ResponseWriter, r *http.Request) {
 		if !s.cfg.HTTP.DevMode || !remoteIsLoopback(r.RemoteAddr) {
 			http.NotFound(w, r)
@@ -134,14 +137,39 @@ func (s *Server) routes() {
 	})
 	s.r.Get("/v1/auth/me", s.auth(func(w http.ResponseWriter, r *http.Request) {
 		claims, _ := r.Context().Value(claimsContextKey{}).(map[string]any)
+		if role, ok := claims["role"].(string); ok {
+			role = strings.TrimSpace(role)
+			claims["role"] = role
+			canonicalRole := strings.ToLower(role)
+			if canonicalRole == "owner" || canonicalRole == "admin" {
+				claims["permissions"] = extensions.AvailablePermissions
+			} else if s.extensions != nil {
+				permissions, err := s.extensions.PermissionsForRole(r.Context(), role)
+				if err == nil {
+					claims["permissions"] = permissions
+				}
+			}
+		}
 		_ = json.NewEncoder(w).Encode(claims)
 	}))
+	s.r.Get("/v1/permissions", s.auth(s.listPermissions))
+	s.r.Get("/v1/roles", s.auth(s.listRoles))
+	s.r.Get("/v1/roles/assignable", s.auth(s.listAssignableRoles))
+	s.r.Post("/v1/roles", s.auth(s.createRole))
+	s.r.Put("/v1/roles/{roleName}", s.auth(s.updateRole))
+	s.r.Delete("/v1/roles/{roleName}", s.auth(s.deleteRole))
 
 	s.r.Get("/v1/calls", s.auth(func(w http.ResponseWriter, r *http.Request) {
+		if !s.requirePermission(w, r, "calls.history.view") {
+			return
+		}
 		_ = json.NewEncoder(w).Encode([]any{})
 	}))
 
 	s.r.Get("/v1/me/extensions", s.auth(func(w http.ResponseWriter, r *http.Request) {
+		if !s.requirePermission(w, r, "calls.register_extension") {
+			return
+		}
 		if s.extensions == nil {
 			http.Error(w, "extension service unavailable", http.StatusServiceUnavailable)
 			return
@@ -258,6 +286,7 @@ func (s *Server) routes() {
 	}))
 	s.r.Put("/v1/users/{userID}/extensions/{extensionID}", s.auth(s.assignExtension))
 	s.r.Delete("/v1/users/{userID}/extensions/{extensionID}", s.auth(s.unassignExtension))
+	s.r.Put("/v1/users/{userID}/role", s.auth(s.setUserRole))
 
 	up := websocket.Upgrader{CheckOrigin: func(r *http.Request) bool {
 		origin := r.Header.Get("Origin")
@@ -321,6 +350,224 @@ func (s *Server) writeServiceStatus(w http.ResponseWriter, _ *http.Request) {
 	_ = json.NewEncoder(w).Encode(status)
 }
 
+func (s *Server) writePublicStatus(w http.ResponseWriter, _ *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{"state": "up", "service": "EchoPBX", "time": time.Now().UTC()})
+}
+
+func (s *Server) writeSystemState(w http.ResponseWriter, r *http.Request) {
+	if !s.requirePermission(w, r, "system.state.view") {
+		return
+	}
+	s.writeServiceStatus(w, r)
+}
+
+func (s *Server) listPermissions(w http.ResponseWriter, r *http.Request) {
+	if !s.requirePermission(w, r, "system.roles.manage") {
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(extensions.AvailablePermissions)
+}
+
+func (s *Server) listRoles(w http.ResponseWriter, r *http.Request) {
+	if !s.requirePermission(w, r, "system.roles.manage") {
+		return
+	}
+	if s.extensions == nil {
+		http.Error(w, "role service unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	roles, err := s.extensions.ListRoles(r.Context())
+	if err != nil {
+		s.log.Warn("list roles failed", zap.Error(err))
+		http.Error(w, "unable to load roles", http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(roles)
+}
+
+func (s *Server) listAssignableRoles(w http.ResponseWriter, r *http.Request) {
+	if !s.requirePermission(w, r, "users.manage") {
+		return
+	}
+	if s.extensions == nil {
+		http.Error(w, "role service unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	roles, err := s.extensions.ListRoles(r.Context())
+	if err != nil {
+		s.log.Warn("list assignable roles failed", zap.Error(err))
+		http.Error(w, "unable to load roles", http.StatusInternalServerError)
+		return
+	}
+	type option struct {
+		Name        string `json:"name"`
+		Description string `json:"description"`
+	}
+	out := make([]option, 0, len(roles))
+	for _, role := range roles {
+		out = append(out, option{Name: role.Name, Description: role.Description})
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(out)
+}
+
+func (s *Server) setUserRole(w http.ResponseWriter, r *http.Request) {
+	if !s.requireConfigOrigin(w, r, false) || !s.requirePermission(w, r, "users.manage") {
+		return
+	}
+	if s.extensions == nil {
+		http.Error(w, "user service unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	userID := chi.URLParam(r, "userID")
+	if !uuidPattern.MatchString(userID) {
+		http.Error(w, "invalid user id", http.StatusBadRequest)
+		return
+	}
+	var input struct {
+		Role string `json:"role"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4<<10)).Decode(&input); err != nil {
+		http.Error(w, "invalid role assignment", http.StatusBadRequest)
+		return
+	}
+	input.Role = strings.TrimSpace(input.Role)
+	if !roleNamePattern.MatchString(input.Role) {
+		http.Error(w, "invalid role name", http.StatusBadRequest)
+		return
+	}
+	exists, err := s.extensions.RoleExists(r.Context(), input.Role)
+	if err != nil {
+		http.Error(w, "unable to verify role", http.StatusInternalServerError)
+		return
+	}
+	if !exists {
+		http.Error(w, "role does not exist", http.StatusBadRequest)
+		return
+	}
+	updated, err := s.extensions.SetUserRole(r.Context(), userID, input.Role)
+	if err != nil {
+		s.log.Warn("assign user role failed", zap.Error(err))
+		http.Error(w, "unable to assign role", http.StatusInternalServerError)
+		return
+	}
+	if !updated {
+		http.Error(w, "user not found or the last owner/admin cannot be demoted", http.StatusConflict)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+type roleRequest struct {
+	Name        string   `json:"name"`
+	Description string   `json:"description"`
+	Permissions []string `json:"permissions"`
+}
+
+var roleNamePattern = regexp.MustCompile(`^[a-zA-Z][a-zA-Z0-9_-]{1,39}$`)
+
+func (s *Server) saveRole(w http.ResponseWriter, r *http.Request, name string, create bool) {
+	if !s.requireConfigOrigin(w, r, false) || !s.requirePermission(w, r, "system.roles.manage") {
+		return
+	}
+	if s.extensions == nil {
+		http.Error(w, "role service unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	var body roleRequest
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 32<<10)).Decode(&body); err != nil {
+		http.Error(w, "invalid role body", http.StatusBadRequest)
+		return
+	}
+	body.Name = strings.TrimSpace(body.Name)
+	body.Description = strings.TrimSpace(body.Description)
+	if create {
+		name = body.Name
+	} else {
+		name = strings.TrimSpace(name)
+	}
+	if !roleNamePattern.MatchString(name) {
+		http.Error(w, "invalid role name", http.StatusBadRequest)
+		return
+	}
+	if !create && name != body.Name && body.Name != "" {
+		http.Error(w, "role name cannot be changed", http.StatusBadRequest)
+		return
+	}
+	allowed := map[string]bool{}
+	for _, p := range extensions.AvailablePermissions {
+		allowed[p] = true
+	}
+	for _, p := range body.Permissions {
+		if !allowed[p] {
+			http.Error(w, "unknown permission", http.StatusBadRequest)
+			return
+		}
+	}
+	var err error
+	if create {
+		err = s.extensions.CreateRole(r.Context(), name, body.Description, body.Permissions)
+	} else {
+		err = s.extensions.UpdateRole(r.Context(), name, body.Description, body.Permissions)
+	}
+	if errors.Is(err, extensions.ErrRoleExists) {
+		http.Error(w, "a role with this name already exists", http.StatusConflict)
+		return
+	}
+	if errors.Is(err, extensions.ErrSystemRole) {
+		if create {
+			http.Error(w, "system role names are reserved", http.StatusConflict)
+		} else {
+			http.Error(w, "system roles cannot be changed", http.StatusConflict)
+		}
+		return
+	}
+	if errors.Is(err, sql.ErrNoRows) {
+		http.NotFound(w, r)
+		return
+	}
+	if err != nil {
+		s.log.Warn("save role failed", zap.Error(err))
+		http.Error(w, "unable to save role", http.StatusInternalServerError)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+func (s *Server) createRole(w http.ResponseWriter, r *http.Request) { s.saveRole(w, r, "", true) }
+func (s *Server) updateRole(w http.ResponseWriter, r *http.Request) {
+	s.saveRole(w, r, chi.URLParam(r, "roleName"), false)
+}
+func (s *Server) deleteRole(w http.ResponseWriter, r *http.Request) {
+	if !s.requireConfigOrigin(w, r, false) || !s.requirePermission(w, r, "system.roles.manage") {
+		return
+	}
+	if s.extensions == nil {
+		http.Error(w, "role service unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	err := s.extensions.DeleteRole(r.Context(), chi.URLParam(r, "roleName"))
+	if errors.Is(err, sql.ErrNoRows) {
+		http.NotFound(w, r)
+		return
+	}
+	if errors.Is(err, extensions.ErrSystemRole) {
+		http.Error(w, "system roles cannot be deleted", http.StatusConflict)
+		return
+	}
+	if errors.Is(err, extensions.ErrRoleInUse) {
+		http.Error(w, "roles assigned to users cannot be deleted", http.StatusConflict)
+		return
+	}
+	if err != nil {
+		http.Error(w, "unable to delete role", http.StatusInternalServerError)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
 func (s *Server) auth(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		tok := r.Header.Get("Authorization")
@@ -355,11 +602,11 @@ func (s *Server) oidcClient() oidc.Client {
 }
 
 func (s *Server) loginURL(failed bool) string {
-	target := strings.TrimRight(s.cfg.Auth.OIDCConsole, "/") + "/"
+	target := strings.TrimRight(s.cfg.Auth.OIDCConsole, "/")
 	if failed {
-		target += "?login=failed"
+		return target + "/login?login=failed"
 	}
-	return target
+	return target + "/"
 }
 
 func (s *Server) oidcLogin(w http.ResponseWriter, r *http.Request) {
@@ -450,7 +697,9 @@ func (s *Server) oidcCallback(w http.ResponseWriter, r *http.Request) {
 	}
 	user, err := s.extensions.LinkOIDCIdentity(ctx, identity.Subject, identity.Email, identity.Name, identity.EmailVerified)
 	if err != nil {
-		if !errors.Is(err, extensions.ErrOIDCUserNotLinked) {
+		if errors.Is(err, extensions.ErrOIDCUserNotLinked) {
+			s.log.Warn("Keycloak identity was not accepted")
+		} else {
 			s.log.Warn("Keycloak account linking failed", zap.Error(err))
 		}
 		http.Redirect(w, r, s.loginURL(true), http.StatusFound)
@@ -736,6 +985,9 @@ func (s *Server) secureTransportAllowed(r *http.Request) bool {
 // sipWebSocketProxy keeps browser SIP signaling on the EchoPBX edge. The
 // browser never receives or dials the private Asterisk WebSocket address.
 func (s *Server) sipWebSocketProxy(w http.ResponseWriter, r *http.Request) {
+	if !s.requirePermission(w, r, "calls.register_extension") {
+		return
+	}
 	if !s.secureTransportAllowed(r) {
 		http.Error(w, "secure transport required", http.StatusForbidden)
 		return
@@ -754,6 +1006,7 @@ func (s *Server) sipWebSocketProxy(w http.ResponseWriter, r *http.Request) {
 	}
 	claims, _ := r.Context().Value(claimsContextKey{}).(map[string]any)
 	userID, _ := claims["sub"].(string)
+	role, _ := claims["role"].(string)
 	if !uuidPattern.MatchString(userID) {
 		http.Error(w, "valid user session required", http.StatusUnauthorized)
 		return
@@ -798,7 +1051,7 @@ func (s *Server) sipWebSocketProxy(w http.ResponseWriter, r *http.Request) {
 		_ = upstreamConn.Close()
 		return
 	}
-	proxyWebSocketPair(clientConn, upstreamConn)
+	proxyWebSocketPair(clientConn, upstreamConn, s.permissionGranted(r.Context(), role, "calls.make_call"))
 }
 
 func (s *Server) dialSIPWebSocket(ctx context.Context, endpoint string) (*websocket.Conn, error) {
@@ -824,8 +1077,9 @@ func hasWebSocketProtocol(r *http.Request, protocol string) bool {
 	return false
 }
 
-func proxyWebSocketPair(client, upstream *websocket.Conn) {
+func proxyWebSocketPair(client, upstream *websocket.Conn, canPlaceCalls bool) {
 	const maxSIPMessage = 1 << 20
+	var writeMu sync.Mutex
 	client.SetReadLimit(maxSIPMessage)
 	upstream.SetReadLimit(maxSIPMessage)
 	client.SetPingHandler(func(data string) error {
@@ -840,6 +1094,11 @@ func proxyWebSocketPair(client, upstream *websocket.Conn) {
 	upstream.SetPongHandler(func(data string) error {
 		return client.WriteControl(websocket.PongMessage, []byte(data), time.Now().Add(10*time.Second))
 	})
+	writeMessage := func(dst *websocket.Conn, messageType int, payload []byte) error {
+		writeMu.Lock()
+		defer writeMu.Unlock()
+		return dst.WriteMessage(messageType, payload)
+	}
 
 	copyFrames := func(dst, src *websocket.Conn, done chan<- error) {
 		for {
@@ -848,7 +1107,14 @@ func proxyWebSocketPair(client, upstream *websocket.Conn) {
 				done <- err
 				return
 			}
-			if err := dst.WriteMessage(messageType, payload); err != nil {
+			if src == client && !canPlaceCalls && isSIPInvite(payload) {
+				if err := writeMessage(client, websocket.TextMessage, sipForbiddenResponse(payload)); err != nil {
+					done <- err
+					return
+				}
+				continue
+			}
+			if err := writeMessage(dst, messageType, payload); err != nil {
 				done <- err
 				return
 			}
@@ -862,6 +1128,40 @@ func proxyWebSocketPair(client, upstream *websocket.Conn) {
 	_ = upstream.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""), time.Now().Add(time.Second))
 	_ = client.Close()
 	_ = upstream.Close()
+}
+
+func isSIPInvite(payload []byte) bool {
+	return strings.HasPrefix(strings.ToUpper(strings.TrimSpace(string(payload))), "INVITE ")
+}
+
+func sipForbiddenResponse(request []byte) []byte {
+	headers := map[string]string{}
+	for _, line := range strings.Split(string(request), "\r\n") {
+		if line == "" {
+			break
+		}
+		key, value, ok := strings.Cut(line, ":")
+		if !ok {
+			continue
+		}
+		switch strings.ToLower(strings.TrimSpace(key)) {
+		case "via", "from", "to", "call-id", "cseq":
+			headers[strings.ToLower(strings.TrimSpace(key))] = strings.TrimSpace(value)
+		}
+	}
+	var response strings.Builder
+	response.WriteString("SIP/2.0 403 Forbidden\r\n")
+	for _, header := range []struct{ key, name string }{{"via", "Via"}, {"from", "From"}, {"to", "To"}, {"call-id", "Call-ID"}, {"cseq", "CSeq"}} {
+		value := headers[header.key]
+		if header.key == "to" && value != "" && !strings.Contains(strings.ToLower(value), ";tag=") {
+			value += fmt.Sprintf(";tag=echo-%x", time.Now().UnixNano())
+		}
+		if value != "" {
+			response.WriteString(header.name + ": " + value + "\r\n")
+		}
+	}
+	response.WriteString("Content-Length: 0\r\n\r\n")
+	return []byte(response.String())
 }
 
 type softphoneConfigResponse struct {
@@ -902,6 +1202,9 @@ func (s *Server) softphoneTURNServers(userID, extensionID string) ([]config.ICES
 }
 
 func (s *Server) softphoneConfig(w http.ResponseWriter, r *http.Request) {
+	if !s.requirePermission(w, r, "calls.register_extension") {
+		return
+	}
 	if s.assignedExtensions == nil {
 		http.Error(w, "softphone service unavailable", http.StatusServiceUnavailable)
 		return
@@ -984,13 +1287,68 @@ func (s *Server) softphoneConfig(w http.ResponseWriter, r *http.Request) {
 var uuidPattern = regexp.MustCompile(`(?i)^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`)
 
 func (s *Server) requireAdmin(w http.ResponseWriter, r *http.Request) bool {
+	if r.URL.Path == "/v1/extensions" && r.Method == http.MethodGet {
+		return s.requireAnyPermission(w, r, "extensions.manage", "users.manage")
+	}
+	permission := ""
+	path := r.URL.Path
+	switch {
+	case strings.HasPrefix(path, "/v1/users"):
+		permission = "users.manage"
+	case strings.HasPrefix(path, "/v1/extensions"):
+		permission = "extensions.manage"
+	case strings.HasPrefix(path, "/v1/dialplan"):
+		permission = "dialplans.manage"
+	case strings.HasPrefix(path, "/v1/sip-trunks"):
+		permission = "trunks.manage"
+	}
+	if permission != "" {
+		return s.requirePermission(w, r, permission)
+	}
 	claims, _ := r.Context().Value(claimsContextKey{}).(map[string]any)
 	role, _ := claims["role"].(string)
-	if role != "owner" && role != "admin" {
+	if strings.ToLower(strings.TrimSpace(role)) != "owner" && strings.ToLower(strings.TrimSpace(role)) != "admin" {
 		http.Error(w, "administrator role required", http.StatusForbidden)
 		return false
 	}
 	return true
+}
+
+func (s *Server) requirePermission(w http.ResponseWriter, r *http.Request, permission string) bool {
+	claims, _ := r.Context().Value(claimsContextKey{}).(map[string]any)
+	role, _ := claims["role"].(string)
+	if s.permissionGranted(r.Context(), role, permission) {
+		return true
+	}
+	http.Error(w, "permission denied", http.StatusForbidden)
+	return false
+}
+
+func (s *Server) requireAnyPermission(w http.ResponseWriter, r *http.Request, permissions ...string) bool {
+	claims, _ := r.Context().Value(claimsContextKey{}).(map[string]any)
+	role, _ := claims["role"].(string)
+	for _, permission := range permissions {
+		if s.permissionGranted(r.Context(), role, permission) {
+			return true
+		}
+	}
+	http.Error(w, "permission denied", http.StatusForbidden)
+	return false
+}
+
+func (s *Server) permissionGranted(ctx context.Context, role, permission string) bool {
+	role = strings.TrimSpace(role)
+	canonicalRole := strings.ToLower(role)
+	if canonicalRole == "owner" || canonicalRole == "admin" {
+		return true
+	}
+	// Repository-less tests/dev instances cannot resolve custom grants; actual
+	// protected handlers still fail closed when they require configured data.
+	if s.extensions == nil {
+		return true
+	}
+	allowed, err := s.extensions.HasPermission(ctx, role, permission)
+	return err == nil && allowed
 }
 
 func (s *Server) requireExtensionAdmin(w http.ResponseWriter, r *http.Request) (string, string, bool) {

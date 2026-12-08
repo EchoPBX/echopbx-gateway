@@ -58,7 +58,180 @@ type User struct {
 	Role  string `json:"role"`
 }
 
-var ErrOIDCUserNotLinked = errors.New("no active EchoPBX account matches the verified Keycloak identity")
+type Role struct {
+	Name        string   `json:"name"`
+	Description string   `json:"description"`
+	SystemRole  bool     `json:"systemRole"`
+	Permissions []string `json:"permissions"`
+}
+
+var AvailablePermissions = []string{"calls.register_extension", "calls.make_call", "calls.history.view", "users.manage", "extensions.manage", "dialplans.manage", "trunks.manage", "system.roles.manage", "system.state.view"}
+var ErrRoleExists = errors.New("role already exists")
+var ErrSystemRole = errors.New("system roles cannot be changed")
+var ErrRoleInUse = errors.New("role is assigned to a user")
+
+func (r *Repository) RoleExists(ctx context.Context, name string) (bool, error) {
+	var exists bool
+	err := r.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM roles WHERE name=$1)`, name).Scan(&exists)
+	return exists, err
+}
+
+func (r *Repository) SetUserRole(ctx context.Context, userID, role string) (bool, error) {
+	result, err := r.db.ExecContext(ctx, `UPDATE users SET role=$2,updated_at=now() WHERE id=$1::uuid AND active=TRUE AND EXISTS(SELECT 1 FROM roles WHERE name=$2) AND (lower(role) NOT IN ('owner','admin') OR lower($2) IN ('owner','admin') OR (SELECT count(*) FROM users WHERE active=TRUE AND lower(role) IN ('owner','admin'))>1)`, userID, role)
+	if err != nil {
+		return false, err
+	}
+	changed, err := result.RowsAffected()
+	return changed > 0, err
+}
+
+func (r *Repository) ListRoles(ctx context.Context) ([]Role, error) {
+	rows, err := r.db.QueryContext(ctx, `SELECT r.name,r.description,r.system_role,COALESCE(array_agg(p.permission) FILTER (WHERE p.permission IS NOT NULL),'{}') FROM roles r LEFT JOIN role_permissions p ON p.role_name=r.name GROUP BY r.name ORDER BY r.name`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]Role, 0)
+	for rows.Next() {
+		var role Role
+		var permissions pq.StringArray
+		if err := rows.Scan(&role.Name, &role.Description, &role.SystemRole, &permissions); err != nil {
+			return nil, err
+		}
+		role.Permissions = permissions
+		if role.Permissions == nil {
+			role.Permissions = []string{}
+		}
+		out = append(out, role)
+	}
+	return out, rows.Err()
+}
+
+func (r *Repository) CreateRole(ctx context.Context, name, description string, permissions []string) error {
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var existingSystem bool
+	err = tx.QueryRowContext(ctx, `SELECT system_role FROM roles WHERE lower(name)=lower($1)`, name).Scan(&existingSystem)
+	if err == nil {
+		if existingSystem {
+			return ErrSystemRole
+		}
+		return ErrRoleExists
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	if _, err = tx.ExecContext(ctx, `INSERT INTO roles(name,description) VALUES($1,$2)`, name, description); err != nil {
+		var pqErr *pq.Error
+		if errors.As(err, &pqErr) && pqErr.Code == "23505" {
+			return ErrRoleExists
+		}
+		return err
+	}
+	if err = insertRolePermissions(ctx, tx, name, permissions); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (r *Repository) UpdateRole(ctx context.Context, name, description string, permissions []string) error {
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var systemRole bool
+	err = tx.QueryRowContext(ctx, `SELECT system_role FROM roles WHERE name=$1 FOR UPDATE`, name).Scan(&systemRole)
+	if err != nil {
+		return err
+	}
+	if systemRole {
+		return ErrSystemRole
+	}
+	result, err := tx.ExecContext(ctx, `UPDATE roles SET description=$2,updated_at=now() WHERE name=$1 AND system_role=FALSE`, name, description)
+	if err != nil {
+		return err
+	}
+	updated, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if updated == 0 {
+		return sql.ErrNoRows
+	}
+	if _, err = tx.ExecContext(ctx, `DELETE FROM role_permissions WHERE role_name=$1`, name); err != nil {
+		return err
+	}
+	if err = insertRolePermissions(ctx, tx, name, permissions); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func insertRolePermissions(ctx context.Context, tx *sql.Tx, name string, permissions []string) error {
+	seen := make(map[string]struct{}, len(permissions))
+	for _, permission := range permissions {
+		if _, ok := seen[permission]; ok {
+			continue
+		}
+		seen[permission] = struct{}{}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO role_permissions(role_name,permission) VALUES($1,$2)`, name, permission); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (r *Repository) DeleteRole(ctx context.Context, name string) error {
+	var systemRole, assigned bool
+	err := r.db.QueryRowContext(ctx, `SELECT system_role, EXISTS(SELECT 1 FROM users WHERE role=roles.name) FROM roles WHERE name=$1`, name).Scan(&systemRole, &assigned)
+	if err != nil {
+		return err
+	}
+	if systemRole {
+		return ErrSystemRole
+	}
+	if assigned {
+		return ErrRoleInUse
+	}
+	result, err := r.db.ExecContext(ctx, `DELETE FROM roles WHERE name=$1 AND system_role=FALSE AND NOT EXISTS(SELECT 1 FROM users WHERE role=$1)`, name)
+	if err != nil {
+		return err
+	}
+	n, err := result.RowsAffected()
+	if err == nil && n == 0 {
+		return sql.ErrNoRows
+	}
+	return err
+}
+
+func (r *Repository) HasPermission(ctx context.Context, role, permission string) (bool, error) {
+	var ok bool
+	err := r.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM role_permissions WHERE role_name=$1 AND permission=$2)`, role, permission).Scan(&ok)
+	return ok, err
+}
+
+func (r *Repository) PermissionsForRole(ctx context.Context, role string) ([]string, error) {
+	rows, err := r.db.QueryContext(ctx, `SELECT permission FROM role_permissions WHERE role_name=$1 ORDER BY permission`, role)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]string, 0)
+	for rows.Next() {
+		var permission string
+		if err := rows.Scan(&permission); err != nil {
+			return nil, err
+		}
+		out = append(out, permission)
+	}
+	return out, rows.Err()
+}
+
+var ErrOIDCUserNotLinked = errors.New("Keycloak identity cannot be linked to an EchoPBX account")
 
 type Repository struct{ db *sql.DB }
 
@@ -326,35 +499,84 @@ func (r *Repository) UserForSession(ctx context.Context, token string) (User, er
 	return u, err
 }
 
-// LinkOIDCIdentity binds an immutable OIDC subject to an already provisioned,
-// active EchoPBX user. First login requires a verified email; local role data
-// remains authoritative and is never imported from the identity provider.
+// oidcUsersHaveNoLocalPassword is stored for accounts created from Keycloak.
+// It is not a bcrypt hash, so password sign-in cannot succeed for them.
+const oidcUsersHaveNoLocalPassword = "!"
+
+// LinkOIDCIdentity binds a verified Keycloak identity to EchoPBX. An existing
+// active user with the same email is linked. Otherwise the first sign-in
+// creates an agent account. Role stays local and is never taken from Keycloak.
+// An email already linked to a different subject is rejected.
 func (r *Repository) LinkOIDCIdentity(ctx context.Context, subject, email, name string, emailVerified bool) (User, error) {
-	if strings.TrimSpace(subject) == "" || strings.TrimSpace(email) == "" || !emailVerified {
+	subject = strings.TrimSpace(subject)
+	email = strings.ToLower(strings.TrimSpace(email))
+	name = strings.TrimSpace(name)
+	if subject == "" || email == "" || !emailVerified {
 		return User{}, ErrOIDCUserNotLinked
 	}
+	if name == "" {
+		name = email
+	}
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return User{}, err
+	}
+	defer tx.Rollback()
+
 	var u User
-	err := r.db.QueryRowContext(ctx, `SELECT id::text,email,display_name,role FROM users WHERE oidc_subject=$1 AND active=TRUE`, subject).Scan(&u.ID, &u.Email, &u.Name, &u.Role)
+	err = tx.QueryRowContext(ctx, `SELECT id::text,email,display_name,role FROM users WHERE oidc_subject=$1 AND active=TRUE FOR UPDATE`, subject).Scan(&u.ID, &u.Email, &u.Name, &u.Role)
 	if err == nil {
+		if err = tx.Commit(); err != nil {
+			return User{}, err
+		}
 		return u, nil
 	}
 	if err != sql.ErrNoRows {
 		return User{}, err
 	}
-	err = r.db.QueryRowContext(ctx, `UPDATE users SET oidc_subject=$1,updated_at=now() WHERE lower(email)=lower($2) AND active=TRUE AND oidc_subject IS NULL RETURNING id::text,email,display_name,role`, subject, strings.TrimSpace(email)).Scan(&u.ID, &u.Email, &u.Name, &u.Role)
-	if err == sql.ErrNoRows {
-		// A second simultaneous first login may observe that the same subject
-		// was linked by the first request while its UPDATE waited on the row.
+
+	var existingSubject sql.NullString
+	var active bool
+	err = tx.QueryRowContext(ctx, `SELECT id::text,email,display_name,role,oidc_subject,active FROM users WHERE lower(email)=lower($1) FOR UPDATE`, email).Scan(&u.ID, &u.Email, &u.Name, &u.Role, &existingSubject, &active)
+	if err == nil {
+		if !active || (existingSubject.Valid && existingSubject.String != "" && existingSubject.String != subject) {
+			return User{}, ErrOIDCUserNotLinked
+		}
+		if !existingSubject.Valid || existingSubject.String == "" {
+			err = tx.QueryRowContext(ctx, `UPDATE users SET oidc_subject=$2,updated_at=now() WHERE id=$1::uuid AND active=TRUE AND oidc_subject IS NULL RETURNING id::text,email,display_name,role`, u.ID, subject).Scan(&u.ID, &u.Email, &u.Name, &u.Role)
+			if err != nil {
+				return User{}, err
+			}
+		}
+		if strings.TrimSpace(u.Name) == "" {
+			u.Name = name
+		}
+		if err = tx.Commit(); err != nil {
+			return User{}, err
+		}
+		return u, nil
+	}
+	if err != sql.ErrNoRows {
+		return User{}, err
+	}
+
+	err = tx.QueryRowContext(ctx, `INSERT INTO users(email,display_name,password_hash,role,oidc_subject) VALUES($1,$2,$3,'agent',$4) RETURNING id::text,email,display_name,role`, email, name, oidcUsersHaveNoLocalPassword, subject).Scan(&u.ID, &u.Email, &u.Name, &u.Role)
+	if err != nil {
+		var pqErr *pq.Error
+		if !errors.As(err, &pqErr) || pqErr.Code != "23505" {
+			return User{}, err
+		}
+		// The transaction is aborted after the unique violation. Read the row
+		// the competing sign-in committed.
+		_ = tx.Rollback()
 		err = r.db.QueryRowContext(ctx, `SELECT id::text,email,display_name,role FROM users WHERE oidc_subject=$1 AND active=TRUE`, subject).Scan(&u.ID, &u.Email, &u.Name, &u.Role)
 		if err == sql.ErrNoRows {
 			return User{}, ErrOIDCUserNotLinked
 		}
+		return u, err
 	}
-	if err != nil {
+	if err = tx.Commit(); err != nil {
 		return User{}, err
-	}
-	if u.Name == "" {
-		u.Name = strings.TrimSpace(name)
 	}
 	return u, nil
 }

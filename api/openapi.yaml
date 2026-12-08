@@ -74,6 +74,66 @@ paths:
       responses:
         '200': { description: Current authenticated user }
         '401': { description: No active session }
+  /v1/permissions:
+    get:
+      summary: List assignable permission keys for role management
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      responses:
+        '200': { description: Permission key list; system.roles.manage required }
+        '403': { description: Permission denied }
+  /v1/roles:
+    get:
+      summary: List roles and permissions
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      responses:
+        '200': { description: Roles; system.roles.manage required }
+    post:
+      summary: Create a role
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name, permissions]
+              properties:
+                name: { type: string, pattern: '^[a-zA-Z][a-zA-Z0-9_-]{1,39}$' }
+                description: { type: string }
+                permissions: { type: array, items: { type: string } }
+      responses:
+        '204': { description: Role created }
+        '400': { description: Invalid role or permission }
+        '403': { description: system.roles.manage required }
+  /v1/roles/assignable:
+    get:
+      summary: List role names available for user assignment
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      responses:
+        '200': { description: Role names; users.manage required }
+        '403': { description: users.manage required }
+  /v1/roles/{roleName}:
+    parameters:
+      - { name: roleName, in: path, required: true, schema: { type: string } }
+    put:
+      summary: Replace a role's description and permission grants
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object, required: [permissions], properties: { name: { type: string }, description: { type: string }, permissions: { type: array, items: { type: string } } } }
+      responses:
+        '204': { description: Role updated }
+        '403': { description: system.roles.manage required }
+        '404': { description: Custom role not found or system role is read-only }
+    delete:
+      summary: Delete an unassigned custom role
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      responses:
+        '204': { description: Role deleted }
+        '403': { description: system.roles.manage required }
+        '409': { description: System roles and roles assigned to users cannot be deleted }
   /v1/calls:
     get:
       security: [{ bearerAuth: [] }, { sessionCookie: [] }]
@@ -152,7 +212,7 @@ paths:
       security: [{ bearerAuth: [] }, { sessionCookie: [] }]
       responses:
         '200': { description: Active users }
-        '403': { description: Owner/admin role required }
+        '403': { description: users.manage required }
   /v1/users/{userID}:
     get:
       summary: Get one active user's details
@@ -162,15 +222,31 @@ paths:
       responses:
         '200': { description: User details }
         '400': { description: Invalid user id }
-        '403': { description: Owner/admin role required }
+        '403': { description: users.manage required }
         '404': { description: User not found or inactive }
+  /v1/users/{userID}/role:
+    put:
+      summary: Assign a role to an active user
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      parameters:
+        - { name: userID, in: path, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object, required: [role], properties: { role: { type: string } } }
+      responses:
+        '204': { description: User role updated }
+        '400': { description: Invalid or unknown role }
+        '403': { description: users.manage required }
+        '409': { description: User not found or last owner/admin cannot be demoted }
   /v1/extensions:
     get:
       summary: List enabled extensions for assignment administration
       security: [{ bearerAuth: [] }, { sessionCookie: [] }]
       responses:
         '200': { description: Enabled extensions }
-        '403': { description: Owner/admin role required }
+        '403': { description: extensions.manage or users.manage required }
     post:
       summary: Create an internal extension
       description: Generates a per-extension SIP credential, stores it encrypted in EchoPBX, and projects the PJSIP endpoint to Asterisk Realtime when configured. Without the Realtime database it remains pending.
@@ -188,7 +264,7 @@ paths:
       responses:
         '201': { description: Internal extension with pending, active, or error provisioning state }
         '400': { description: Invalid extension data }
-        '403': { description: Owner/admin role required }
+        '403': { description: extensions.manage required }
         '409': { description: Extension number already exists }
         '503': { description: Credential encryption key is not configured }
   /v1/extensions/{extensionID}/provision:
@@ -200,7 +276,7 @@ paths:
       responses:
         '204': { description: Extension projected and marked active }
         '400': { description: Invalid extension id }
-        '403': { description: Owner/admin role required }
+        '403': { description: extensions.manage required }
         '404': { description: Extension not found or disabled }
         '502': { description: Realtime projection failed; extension remains unavailable }
         '503': { description: Realtime database or encryption key is not configured }
@@ -211,7 +287,7 @@ paths:
       security: [{ bearerAuth: [] }, { sessionCookie: [] }]
       responses:
         '200': { description: EchoPBX Realtime dialplan rules }
-        '403': { description: Owner/admin role required }
+        '403': { description: dialplans.manage required }
         '503': { description: Asterisk Realtime database is not configured or unavailable }
   /v1/sip-trunks:
     get:
@@ -219,7 +295,7 @@ paths:
       security: [{ bearerAuth: [] }, { sessionCookie: [] }]
       responses:
         '200': { description: SIP trunk configuration; secret values are never returned }
-        '403': { description: Owner/admin role required }
+        '403': { description: trunks.manage required }
     post:
       summary: Create a generic or Twilio SIP trunk/domain
       description: Credentials are encrypted at rest; the trunk remains pending until Asterisk Realtime projection is implemented.
@@ -242,7 +318,7 @@ paths:
       responses:
         '201': { description: Created SIP trunk; secret never included in response }
         '400': { description: Invalid trunk configuration }
-        '403': { description: Owner/admin role or secure transport required }
+        '403': { description: trunks.manage or secure transport required }
         '503': { description: Secret encryption or database is not configured }
   /v1/sip-trunks/{trunkID}:
     parameters:
@@ -273,7 +349,7 @@ paths:
         - { name: userID, in: path, required: true, schema: { type: string, format: uuid } }
       responses:
         '200': { description: Assigned extensions }
-        '403': { description: Owner/admin role required }
+        '403': { description: users.manage required }
   /v1/users/{userID}/extensions/{extensionID}:
     parameters:
       - { name: userID, in: path, required: true, schema: { type: string, format: uuid } }
@@ -284,14 +360,14 @@ paths:
       responses:
         '204': { description: Assignment created }
         '400': { description: Invalid identifier }
-        '403': { description: Administrator role required }
+        '403': { description: users.manage required }
         '409': { description: Assignment exists or target is unavailable }
     delete:
       summary: Remove an extension assignment (owner/admin JWT role required)
       security: [{ bearerAuth: [] }, { sessionCookie: [] }]
       responses:
         '204': { description: Assignment removed }
-        '403': { description: Administrator role required }
+        '403': { description: users.manage required }
         '404': { description: Assignment not found }
 components:
   securitySchemes:

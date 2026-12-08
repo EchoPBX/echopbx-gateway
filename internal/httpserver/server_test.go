@@ -92,6 +92,36 @@ func TestProductionStatusRequiresASession(t *testing.T) {
 	}
 }
 
+func TestPublicStatusDoesNotExposeInfrastructureComponents(t *testing.T) {
+	cfg := &config.Config{}
+	s := New(cfg, zap.NewNop(), events.NewBus())
+	s.SetServiceStatus(func() any {
+		return map[string]any{"asterisk_ari": map[string]string{"state": "connected"}, "database": map[string]string{"state": "connected"}}
+	})
+	recorder := httptest.NewRecorder()
+	s.writePublicStatus(recorder, httptest.NewRequest(http.MethodGet, "/v1/status", nil))
+	var body map[string]any
+	if err := json.Unmarshal(recorder.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	if body["state"] != "up" || body["asterisk_ari"] != nil || body["database"] != nil {
+		t.Fatalf("public status exposed component details: %#v", body)
+	}
+}
+
+func TestSIPInvitePermissionDenialBuilds403Response(t *testing.T) {
+	request := []byte("INVITE sip:1002@example.test SIP/2.0\r\nVia: SIP/2.0/WSS client.invalid;branch=z9hG4bK-1\r\nFrom: <sip:1001@example.test>;tag=a\r\nTo: <sip:1002@example.test>\r\nCall-ID: call-1\r\nCSeq: 1 INVITE\r\nContent-Length: 0\r\n\r\n")
+	if !isSIPInvite(request) {
+		t.Fatal("INVITE was not detected")
+	}
+	response := string(sipForbiddenResponse(request))
+	for _, expected := range []string{"SIP/2.0 403 Forbidden", "Via: SIP/2.0/WSS", "Call-ID: call-1", "CSeq: 1 INVITE", "Content-Length: 0"} {
+		if !strings.Contains(response, expected) {
+			t.Fatalf("403 response missing %q: %s", expected, response)
+		}
+	}
+}
+
 func TestLogoutAllowsGuardedSameOriginNavigation(t *testing.T) {
 	cfg := &config.Config{}
 	cfg.HTTP.DevMode = true
@@ -621,7 +651,7 @@ func TestProxyWebSocketPairRelaysSIPFrames(t *testing.T) {
 	asteriskProxy, asteriskPeer := newPipeWebSocketPair(t)
 	done := make(chan struct{})
 	go func() {
-		proxyWebSocketPair(browserProxy, asteriskProxy)
+		proxyWebSocketPair(browserProxy, asteriskProxy, true)
 		close(done)
 	}()
 	defer func() {
