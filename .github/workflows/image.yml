@@ -49,18 +49,3 @@ jobs:
           annotations: ${{ steps.meta.outputs.annotations }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
-
-      - name: Make the package public
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          name="${{ github.event.repository.name }}"
-          for _ in 1 2 3 4 5 6; do
-            if gh api --method PUT \
-              "/orgs/${{ github.repository_owner }}/packages/container/${name}/visibility" \
-              -f visibility=public; then
-              exit 0
-            fi
-            sleep 10
-          done
-          exit 1
