@@ -522,7 +522,8 @@ func TestSecureRequestTrustsOnlyConfiguredForwardingProxy(t *testing.T) {
 		want                bool
 	}{
 		{"trusted proxy HTTPS", "10.20.1.15:8080", "https", true},
-		{"untrusted peer spoof", "192.0.2.4:8080", "https", false},
+		{"trusted proxy WSS", "10.20.1.15:8080", "wss", true},
+		{"untrusted peer spoof", "192.0.2.4:8080", "wss", false},
 		{"trusted proxy plaintext", "10.20.1.15:8080", "http", false},
 		{"ambiguous forwarded chain", "10.20.1.15:8080", "https,http", false},
 	}

@@ -690,6 +690,8 @@ func (s *Server) secureCookiesEnabled() bool {
 
 // isSecureRequest trusts forwarded HTTPS only when the immediate peer is an
 // explicitly configured proxy. Never trust X-Forwarded-Proto from browsers.
+// Traefik reports a TLS WebSocket upgrade as "wss"; that hop is still TLS.
+// A mixed chain such as "https,http" stays rejected.
 func (s *Server) isSecureRequest(r *http.Request) bool {
 	if r.TLS != nil {
 		return true
@@ -698,7 +700,15 @@ func (s *Server) isSecureRequest(r *http.Request) bool {
 		return false
 	}
 	forwardedProto := r.Header.Values("X-Forwarded-Proto")
-	return len(forwardedProto) == 1 && forwardedProto[0] == "https"
+	if len(forwardedProto) != 1 {
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(forwardedProto[0])) {
+	case "https", "wss":
+		return true
+	default:
+		return false
+	}
 }
 
 func (s *Server) isTrustedProxy(remote string) bool {
