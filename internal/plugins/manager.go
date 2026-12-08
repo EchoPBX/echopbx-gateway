@@ -4,14 +4,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/EchoPBX/echopbx-gateway/internal/config"
+	"github.com/EchoPBX/echopbx-sdk"
+	"go.uber.org/zap"
 	"os"
 	"plugin"
 	"sync"
 	"time"
-
-	"github.com/EchoPBX/echopbx-gateway/internal/config"
-	"github.com/EchoPBX/echopbx-gateway/pkg/sdk"
-	"go.uber.org/zap"
 )
 
 type PluginManifest struct {

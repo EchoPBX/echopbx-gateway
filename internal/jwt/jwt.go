@@ -35,6 +35,9 @@ func NewValidator(pubPemPaths []string, issuer, audience string) (*Validator, er
 }
 
 func (v *Validator) Verify(tokenStr string) (jwt.MapClaims, error) {
+	if v == nil || len(v.keys) == 0 {
+		return nil, errors.New("no JWT verification keys configured")
+	}
 	tok, err := jwt.Parse(tokenStr, func(t *jwt.Token) (any, error) {
 		kid, _ := t.Header["kid"].(string)
 		for _, c := range v.keys {

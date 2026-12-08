@@ -3,7 +3,7 @@ package events
 import (
 	"sync"
 
-	"github.com/EchoPBX/echopbx-gateway/pkg/sdk"
+	sdk "github.com/EchoPBX/echopbx-sdk"
 )
 
 type Bus struct {

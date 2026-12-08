@@ -11,8 +11,11 @@ import (
 	"time"
 
 	"github.com/EchoPBX/echopbx-gateway/internal/ari"
+	"github.com/EchoPBX/echopbx-gateway/internal/asteriskrealtime"
 	"github.com/EchoPBX/echopbx-gateway/internal/config"
+	"github.com/EchoPBX/echopbx-gateway/internal/databaseprobe"
 	"github.com/EchoPBX/echopbx-gateway/internal/events"
+	"github.com/EchoPBX/echopbx-gateway/internal/extensions"
 	"github.com/EchoPBX/echopbx-gateway/internal/httpserver"
 	"github.com/EchoPBX/echopbx-gateway/internal/logging"
 	"github.com/EchoPBX/echopbx-gateway/internal/plugins"
@@ -22,9 +25,6 @@ import (
 
 func main() {
 	cfgPath := os.Getenv("ECHOPBX_CONFIG")
-	if cfgPath == "" {
-		cfgPath = "/etc/echopbx/config.yaml"
-	}
 
 	cfg, err := config.Load(cfgPath)
 	if err != nil {
@@ -54,16 +54,50 @@ Config:  ` + cfgPath + `
 	bus := events.NewBus()
 
 	srv := httpserver.New(cfg, logger, bus)
+	extensionRepo, err := extensions.New(*cfg)
+	if err != nil {
+		logger.Fatal("extension repository", zap.Error(err))
+	}
+	if extensionRepo != nil {
+		defer extensionRepo.Close()
+	}
+	srv.SetExtensionRepository(extensionRepo)
+	realtimeProjector, err := asteriskrealtime.New(*cfg)
+	if err != nil {
+		logger.Fatal("Asterisk Realtime projector", zap.Error(err))
+	}
+	if realtimeProjector != nil {
+		defer realtimeProjector.Close()
+	}
+	if realtimeProjector != nil {
+		srv.SetRealtimeProjector(realtimeProjector)
+	}
 	ariClient, err := ari.NewClient(cfg, logger, bus)
 	if err != nil {
 		logger.Fatal("ari client", zap.Error(err))
 	}
+	dbProbe := databaseprobe.New(*cfg)
+	srv.SetServiceStatus(func() any {
+		realtimeStatus := map[string]string{"state": "not_configured"}
+		if realtimeProjector.Ready() {
+			probeCtx, probeCancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+			if err := realtimeProjector.Ping(probeCtx); err == nil {
+				realtimeStatus["state"] = "connected"
+			} else {
+				realtimeStatus["state"] = "disconnected"
+				realtimeStatus["last_error"] = err.Error()
+			}
+			probeCancel()
+		}
+		return map[string]any{"asterisk_ari": ariClient.Status(), "database": dbProbe.Status(), "asterisk_realtime": realtimeStatus}
+	})
 	pluginMgr := plugins.NewManager(cfg, logger, bus)
 	_ = pluginMgr.LoadManifest("/etc/echopbx/plugins.json")
 
 	// ARI loop
 	ctx, cancel := context.WithCancel(context.Background())
 	go ariClient.Run(ctx)
+	go dbProbe.Run(ctx)
 
 	// Hot reload con SIGHUP
 	reloader.OnSIGHUP(func() {

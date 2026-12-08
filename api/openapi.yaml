@@ -11,17 +11,295 @@ paths:
         '200': { description: OK }
   /v1/info:
     get:
-      security: [{ bearerAuth: [] }]
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
       responses:
         '200': { description: Info }
+  /v1/auth/login:
+    get:
+      summary: Start Keycloak OIDC sign-in (authorization code with PKCE S256)
+      responses:
+        '302': { description: Redirect to Keycloak authorization endpoint }
+        '503': { description: OIDC is not configured or Keycloak is unavailable }
+    post:
+      summary: Create a local password session for development only; disabled when OIDC is configured
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email, password]
+              properties:
+                email: { type: string, format: email }
+                password: { type: string, format: password }
+      responses:
+        '200': { description: Signed-in user and session cookie }
+        '401': { description: Invalid credentials }
+        '429': { description: Login rate limit exceeded }
+  /v1/auth/callback:
+    get:
+      summary: Complete Keycloak OIDC sign-in and create an EchoPBX session
+      parameters:
+        - in: query
+          name: code
+          schema: { type: string }
+        - in: query
+          name: state
+          schema: { type: string }
+      responses:
+        '302': { description: Redirect to EchoPBX console after completing sign-in }
+        '503': { description: Session service unavailable }
+  /v1/auth/provider:
+    get:
+      summary: Report the configured sign-in provider without exposing credentials
+      responses:
+        '200':
+          description: Provider mode
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [provider]
+                properties:
+                  provider: { type: string, enum: [keycloak, local, unavailable] }
+  /v1/auth/logout:
+    post:
+      security: [{ sessionCookie: [] }]
+      responses:
+        '303': { description: Session revoked and browser redirected through Keycloak logout }
+        '403': { description: Request origin rejected }
+  /v1/auth/me:
+    get:
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      responses:
+        '200': { description: Current authenticated user }
+        '401': { description: No active session }
   /v1/calls:
     get:
-      security: [{ bearerAuth: [] }]
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
       responses:
         '200': { description: Calls }
+  /v1/me/extensions:
+    get:
+      summary: List enabled extensions assigned to the authenticated user
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      responses:
+        '200':
+          description: Assigned extensions (SIP credentials are never returned here)
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  type: object
+                  required: [id, number, name]
+                  properties:
+                    id: { type: string, format: uuid }
+                    number: { type: string }
+                    name: { type: string }
+        '401': { description: Missing or invalid JWT, or token subject missing }
+        '503': { description: Extension repository is not configured }
+  /v1/me/extensions/{extensionID}/softphone:
+    get:
+      summary: Get the assigned extension's browser softphone credentials
+      description: Returns SIP digest credentials and short-lived TURN REST credentials only to the authenticated user assigned to this enabled extension. Requires HTTPS, except for loopback development, and responses are never cacheable.
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      parameters:
+        - { name: extensionID, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '200':
+          description: Softphone configuration; keep credentials in memory only
+          headers:
+            Cache-Control: { schema: { type: string }, example: 'no-store, private' }
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [websocketUrl, sipUri, authorizationUsername, authorizationPassword, turnServers]
+                properties:
+                  extensionId: { type: string, format: uuid }
+                  extension: { type: string }
+                  websocketUrl: { type: string, format: uri, example: 'wss://console.example.test/v1/softphone/ws' }
+                  sipUri: { type: string, example: 'sip:1001@sip.example.test' }
+                  authorizationUsername: { type: string }
+                  authorizationPassword: { type: string, format: password }
+                  turnServers:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        urls: { type: array, items: { type: string } }
+                        username: { type: string }
+                        credential: { type: string, format: password }
+        '403': { description: HTTPS or allowed browser origin required }
+        '404': { description: Extension is not assigned to the authenticated user }
+        '503': { description: Softphone credentials or signaling configuration unavailable }
+  /v1/softphone/ws:
+    get:
+      summary: Authenticated SIP-over-WebSocket proxy
+      description: Requires an EchoPBX session cookie and an allowed browser Origin. EchoPBX relays SIP frames to its configured private Asterisk /ws upstream; production requires WSS. Loopback WS is development-only.
+      security: [{ sessionCookie: [] }]
+      responses:
+        '101': { description: WebSocket upgraded with the sip subprotocol }
+        '400': { description: SIP WebSocket upgrade or sip subprotocol required }
+        '401': { description: Missing or invalid session }
+        '403': { description: Secure transport or allowed browser Origin required }
+        '502': { description: Asterisk SIP WebSocket upstream unavailable }
+        '503': { description: SIP signaling proxy is not configured }
+  /v1/users:
+    get:
+      summary: List active users for assignment administration
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      responses:
+        '200': { description: Active users }
+        '403': { description: Owner/admin role required }
+  /v1/users/{userID}:
+    get:
+      summary: Get one active user's details
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      parameters:
+        - { name: userID, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '200': { description: User details }
+        '400': { description: Invalid user id }
+        '403': { description: Owner/admin role required }
+        '404': { description: User not found or inactive }
+  /v1/extensions:
+    get:
+      summary: List enabled extensions for assignment administration
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      responses:
+        '200': { description: Enabled extensions }
+        '403': { description: Owner/admin role required }
+    post:
+      summary: Create an internal extension
+      description: Generates a per-extension SIP credential, stores it encrypted in EchoPBX, and projects the PJSIP endpoint to Asterisk Realtime when configured. Without the Realtime database it remains pending.
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [number, name]
+              properties:
+                number: { type: string, pattern: '^[0-9]{2,12}$' }
+                name: { type: string, maxLength: 100 }
+      responses:
+        '201': { description: Internal extension with pending, active, or error provisioning state }
+        '400': { description: Invalid extension data }
+        '403': { description: Owner/admin role required }
+        '409': { description: Extension number already exists }
+        '503': { description: Credential encryption key is not configured }
+  /v1/extensions/{extensionID}/provision:
+    post:
+      summary: Retry PJSIP Realtime provisioning for an internal extension
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      parameters:
+        - { name: extensionID, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '204': { description: Extension projected and marked active }
+        '400': { description: Invalid extension id }
+        '403': { description: Owner/admin role required }
+        '404': { description: Extension not found or disabled }
+        '502': { description: Realtime projection failed; extension remains unavailable }
+        '503': { description: Realtime database or encryption key is not configured }
+  /v1/dialplan:
+    get:
+      summary: List EchoPBX-managed Asterisk Realtime dialplan rules
+      description: Returns only rows in the reserved echopbx-* contexts.
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      responses:
+        '200': { description: EchoPBX Realtime dialplan rules }
+        '403': { description: Owner/admin role required }
+        '503': { description: Asterisk Realtime database is not configured or unavailable }
+  /v1/sip-trunks:
+    get:
+      summary: List configured SIP trunks and domains
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      responses:
+        '200': { description: SIP trunk configuration; secret values are never returned }
+        '403': { description: Owner/admin role required }
+    post:
+      summary: Create a generic or Twilio SIP trunk/domain
+      description: Credentials are encrypted at rest; the trunk remains pending until Asterisk Realtime projection is implemented.
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name, sipDomain, authType]
+              properties:
+                name: { type: string }
+                provider: { type: string, enum: [generic, twilio] }
+                sipDomain: { type: string, example: example.sip.twilio.com }
+                outboundProxy: { type: string }
+                authType: { type: string, enum: [ip_acl, credentials] }
+                authUsername: { type: string }
+                password: { type: string, format: password, writeOnly: true }
+      responses:
+        '201': { description: Created SIP trunk; secret never included in response }
+        '400': { description: Invalid trunk configuration }
+        '403': { description: Owner/admin role or secure transport required }
+        '503': { description: Secret encryption or database is not configured }
+  /v1/sip-trunks/{trunkID}:
+    parameters:
+      - { name: trunkID, in: path, required: true, schema: { type: string, format: uuid } }
+    put:
+      summary: Update SIP trunk configuration
+      description: Leave password blank to preserve the existing encrypted credential; set authType to ip_acl to remove it.
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object }
+      responses:
+        '204': { description: SIP trunk updated }
+        '404': { description: Trunk not found }
+    delete:
+      summary: Delete SIP trunk configuration
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      responses:
+        '204': { description: Trunk removed }
+        '404': { description: Trunk not found }
+  /v1/users/{userID}/extensions:
+    get:
+      summary: List one user's enabled extension assignments
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      parameters:
+        - { name: userID, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '200': { description: Assigned extensions }
+        '403': { description: Owner/admin role required }
+  /v1/users/{userID}/extensions/{extensionID}:
+    parameters:
+      - { name: userID, in: path, required: true, schema: { type: string, format: uuid } }
+      - { name: extensionID, in: path, required: true, schema: { type: string, format: uuid } }
+    put:
+      summary: Assign an extension to a user (owner/admin JWT role required)
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      responses:
+        '204': { description: Assignment created }
+        '400': { description: Invalid identifier }
+        '403': { description: Administrator role required }
+        '409': { description: Assignment exists or target is unavailable }
+    delete:
+      summary: Remove an extension assignment (owner/admin JWT role required)
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      responses:
+        '204': { description: Assignment removed }
+        '403': { description: Administrator role required }
+        '404': { description: Assignment not found }
 components:
   securitySchemes:
     bearerAuth:
       type: http
       scheme: bearer
       bearerFormat: JWT
+    sessionCookie:
+      type: apiKey
+      in: cookie
+      name: echopbx_session

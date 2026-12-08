@@ -1,13 +1,27 @@
 package httpserver
 
 import (
+	"context"
+	"crypto/tls"
+	"database/sql"
 	"encoding/json"
+	"errors"
+	"fmt"
+	"net"
 	"net/http"
+	"net/url"
+	"regexp"
+	"strings"
+	"sync"
 	"time"
 
+	"github.com/EchoPBX/echopbx-gateway/internal/asteriskrealtime"
 	"github.com/EchoPBX/echopbx-gateway/internal/config"
+	"github.com/EchoPBX/echopbx-gateway/internal/extensions"
 	"github.com/EchoPBX/echopbx-gateway/internal/jwt"
-	"github.com/EchoPBX/echopbx-gateway/pkg/sdk"
+	"github.com/EchoPBX/echopbx-gateway/internal/oidc"
+	"github.com/EchoPBX/echopbx-gateway/internal/secrets"
+	"github.com/EchoPBX/echopbx-sdk"
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/cors"
 	"github.com/gorilla/websocket"
@@ -15,27 +29,69 @@ import (
 )
 
 type Server struct {
-	cfg *config.Config
-	log *zap.Logger
-	bus sdk.Bus
-	r   *chi.Mux
-	jwt *jwt.Validator
+	cfg                *config.Config
+	log                *zap.Logger
+	bus                sdk.Bus
+	r                  *chi.Mux
+	jwt                *jwt.Validator
+	jwtErr             error
+	serviceStatus      func() any
+	extensions         *extensions.Repository
+	assignedExtensions interface {
+		AssignedForUser(context.Context, string, string) (extensions.Extension, error)
+		ListProvisionedForUser(context.Context, string) ([]extensions.Extension, error)
+	}
+	softphoneCredentials interface {
+		AssignedSoftphoneCredential(context.Context, string, string) (extensions.Extension, extensions.SoftphoneCredential, error)
+	}
+	realtimeProjector interface {
+		ProvisionEndpoint(context.Context, asteriskrealtime.Endpoint) error
+		ListDialplan(context.Context) ([]asteriskrealtime.DialplanRule, error)
+	}
+	sipWebSocketDial func(context.Context, string) (*websocket.Conn, error)
+	secretBox        *secrets.Box
+	loginMu          sync.Mutex
+	loginAttempts    map[string][]time.Time
+	oidcMu           sync.Mutex
+	oidcStates       map[string]oidcAuthState
+}
+
+type oidcAuthState struct {
+	nonce, verifier string
+	expiresAt       time.Time
 }
 
 func New(cfg *config.Config, log *zap.Logger, bus sdk.Bus) *Server {
-	v, _ := jwt.NewValidator(cfg.Auth.JWTPublicKeys, cfg.Auth.Issuer, cfg.Auth.Audience)
+	v, jwtErr := jwt.NewValidator(cfg.Auth.JWTPublicKeys, cfg.Auth.Issuer, cfg.Auth.Audience)
+	secretBox, _ := secrets.New(cfg.SecretEncryptionKey)
 	r := chi.NewRouter()
 	r.Use(cors.Handler(cors.Options{
-		AllowedOrigins: []string{"*"},
+		AllowedOrigins: cfg.HTTP.AllowedOrigins,
 		AllowedMethods: []string{"GET", "POST", "PUT", "DELETE", "OPTIONS"},
+		AllowedHeaders: []string{"Accept", "Authorization", "Content-Type"},
 	}))
-	s := &Server{cfg: cfg, log: log, bus: bus, r: r, jwt: v}
+	s := &Server{cfg: cfg, log: log, bus: bus, r: r, jwt: v, jwtErr: jwtErr, secretBox: secretBox, loginAttempts: make(map[string][]time.Time), oidcStates: make(map[string]oidcAuthState)}
 	s.routes()
 	return s
 }
 
-func (s *Server) Router() http.Handler      { return s.r }
-func (s *Server) Reload(cfg *config.Config) { s.cfg = cfg }
+func (s *Server) Router() http.Handler { return s.r }
+func (s *Server) Reload(cfg *config.Config) {
+	s.cfg = cfg
+	s.secretBox, _ = secrets.New(cfg.SecretEncryptionKey)
+}
+func (s *Server) SetServiceStatus(provider func() any) { s.serviceStatus = provider }
+func (s *Server) SetExtensionRepository(repo *extensions.Repository) {
+	s.extensions = repo
+	s.assignedExtensions = repo
+	s.softphoneCredentials = repo
+}
+func (s *Server) SetRealtimeProjector(projector interface {
+	ProvisionEndpoint(context.Context, asteriskrealtime.Endpoint) error
+	ListDialplan(context.Context) ([]asteriskrealtime.DialplanRule, error)
+}) {
+	s.realtimeProjector = projector
+}
 
 func (s *Server) routes() {
 	s.r.Get("/healthz", func(w http.ResponseWriter, r *http.Request) {
@@ -43,18 +99,182 @@ func (s *Server) routes() {
 		_, _ = w.Write([]byte("ok"))
 	})
 
+	// This unauthenticated endpoint exists only for a local development UI.
+	// Config validation guarantees the server itself is loopback-bound in dev mode.
+	s.r.Get("/v1/dev/status", func(w http.ResponseWriter, r *http.Request) {
+		if !s.cfg.HTTP.DevMode || !remoteIsLoopback(r.RemoteAddr) {
+			http.NotFound(w, r)
+			return
+		}
+		status := map[string]any{"service": "running", "time": time.Now().UTC()}
+		if s.serviceStatus != nil {
+			if details, ok := s.serviceStatus().(map[string]any); ok {
+				for key, value := range details {
+					status[key] = value
+				}
+			}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(status)
+	})
+
 	s.r.Get("/v1/info", s.auth(func(w http.ResponseWriter, r *http.Request) {
 		resp := map[string]any{"name": "echopbx-gateway", "time": time.Now().UTC()}
 		_ = json.NewEncoder(w).Encode(resp)
+	}))
+	s.r.Get("/v1/auth/login", s.oidcLogin)
+	s.r.Get("/v1/auth/callback", s.oidcCallback)
+	s.r.Post("/v1/auth/login", s.login) // local password fallback is disabled once OIDC is configured
+	// Logout is a guarded same-origin navigation so the browser can follow the
+	// Gateway's redirect to the identity provider without form submission quirks.
+	s.r.Get("/v1/auth/logout", s.logout)
+	s.r.Post("/v1/auth/logout", s.logout) // retain POST compatibility for API clients
+	s.r.Get("/v1/auth/provider", func(w http.ResponseWriter, r *http.Request) {
+		provider := "local"
+		if s.cfg.Auth.OIDCIssuer != "" {
+			provider = "keycloak"
+		} else if !s.cfg.HTTP.DevMode {
+			provider = "unavailable"
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]string{"provider": provider})
+	})
+	s.r.Get("/v1/auth/me", s.auth(func(w http.ResponseWriter, r *http.Request) {
+		claims, _ := r.Context().Value(claimsContextKey{}).(map[string]any)
+		_ = json.NewEncoder(w).Encode(claims)
 	}))
 
 	s.r.Get("/v1/calls", s.auth(func(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode([]any{})
 	}))
 
-	up := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+	s.r.Get("/v1/me/extensions", s.auth(func(w http.ResponseWriter, r *http.Request) {
+		if s.extensions == nil {
+			http.Error(w, "extension service unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		claims, _ := r.Context().Value(claimsContextKey{}).(map[string]any)
+		userID, _ := claims["sub"].(string)
+		if userID == "" {
+			http.Error(w, "token subject is required", http.StatusUnauthorized)
+			return
+		}
+		if !uuidPattern.MatchString(userID) {
+			http.Error(w, "token subject is not a valid user id", http.StatusUnauthorized)
+			return
+		}
+		items, err := s.extensions.ListProvisionedForUser(r.Context(), userID)
+		if err != nil {
+			s.log.Warn("list user extensions failed", zap.Error(err))
+			http.Error(w, "unable to load extensions", http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(items)
+	}))
+	s.r.Get("/v1/me/extensions/{extensionID}/softphone", s.auth(s.softphoneConfig))
+	s.r.Get("/v1/softphone/ws", s.auth(s.sipWebSocketProxy))
+	s.r.Get("/v1/extensions", s.auth(func(w http.ResponseWriter, r *http.Request) {
+		if s.extensions == nil {
+			http.Error(w, "extension service unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		if !s.requireAdmin(w, r) {
+			return
+		}
+		items, err := s.extensions.ListEnabled(r.Context())
+		if err != nil {
+			s.log.Warn("list extensions failed", zap.Error(err))
+			http.Error(w, "unable to load extensions", http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(items)
+	}))
+	s.r.Post("/v1/extensions", s.auth(s.createExtension))
+	s.r.Post("/v1/extensions/{extensionID}/provision", s.auth(s.provisionExtension))
+	s.r.Get("/v1/dialplan", s.auth(s.listDialplan))
+	s.r.Get("/v1/sip-trunks", s.auth(s.listSIPTrunks))
+	s.r.Post("/v1/sip-trunks", s.auth(s.createSIPTrunk))
+	s.r.Put("/v1/sip-trunks/{trunkID}", s.auth(s.updateSIPTrunk))
+	s.r.Delete("/v1/sip-trunks/{trunkID}", s.auth(s.deleteSIPTrunk))
+	s.r.Get("/v1/users", s.auth(func(w http.ResponseWriter, r *http.Request) {
+		if s.extensions == nil {
+			http.Error(w, "user service unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		if !s.requireAdmin(w, r) {
+			return
+		}
+		items, err := s.extensions.ListUsers(r.Context())
+		if err != nil {
+			s.log.Warn("list users failed", zap.Error(err))
+			http.Error(w, "unable to load users", http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(items)
+	}))
+	s.r.Get("/v1/users/{userID}", s.auth(func(w http.ResponseWriter, r *http.Request) {
+		if s.extensions == nil {
+			http.Error(w, "user service unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		if !s.requireAdmin(w, r) {
+			return
+		}
+		userID := chi.URLParam(r, "userID")
+		if !uuidPattern.MatchString(userID) {
+			http.Error(w, "invalid user id", http.StatusBadRequest)
+			return
+		}
+		user, err := s.extensions.GetUser(r.Context(), userID)
+		if err == sql.ErrNoRows {
+			http.NotFound(w, r)
+			return
+		}
+		if err != nil {
+			s.log.Warn("load user failed", zap.Error(err))
+			http.Error(w, "unable to load user", http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(user)
+	}))
+	s.r.Get("/v1/users/{userID}/extensions", s.auth(func(w http.ResponseWriter, r *http.Request) {
+		if s.extensions == nil {
+			http.Error(w, "extension service unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		if !s.requireAdmin(w, r) {
+			return
+		}
+		userID := chi.URLParam(r, "userID")
+		if !uuidPattern.MatchString(userID) {
+			http.Error(w, "invalid user id", http.StatusBadRequest)
+			return
+		}
+		items, err := s.extensions.ListForUser(r.Context(), userID)
+		if err != nil {
+			s.log.Warn("list user extensions failed", zap.Error(err))
+			http.Error(w, "unable to load extensions", http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(items)
+	}))
+	s.r.Put("/v1/users/{userID}/extensions/{extensionID}", s.auth(s.assignExtension))
+	s.r.Delete("/v1/users/{userID}/extensions/{extensionID}", s.auth(s.unassignExtension))
+
+	up := websocket.Upgrader{CheckOrigin: func(r *http.Request) bool {
+		origin := r.Header.Get("Origin")
+		return origin == "http://localhost:5173" || origin == "http://127.0.0.1:5173"
+	}}
 	s.r.Get("/v1/events", func(w http.ResponseWriter, r *http.Request) {
-		// (MVP) sin auth en WS
+		if !s.cfg.HTTP.DevMode || !remoteIsLoopback(r.RemoteAddr) {
+			http.NotFound(w, r)
+			return
+		}
 		conn, err := up.Upgrade(w, r, nil)
 		if err != nil {
 			s.log.Warn("ws upgrade failed", zap.Error(err))
@@ -98,17 +318,736 @@ func (s *Server) routes() {
 func (s *Server) auth(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		tok := r.Header.Get("Authorization")
-		if tok == "" {
-			http.Error(w, "missing token", http.StatusUnauthorized)
-			return
+		var claims map[string]any
+		if strings.HasPrefix(tok, "Bearer ") && s.jwt != nil && s.jwtErr == nil {
+			parsed, err := s.jwt.Verify(strings.TrimPrefix(tok, "Bearer "))
+			if err == nil {
+				claims = map[string]any(parsed)
+			}
 		}
-		if len(tok) > 7 && tok[:7] == "Bearer " {
-			tok = tok[7:]
+		if claims == nil {
+			cookie, err := r.Cookie("echopbx_session")
+			if err == nil && s.extensions != nil {
+				user, lookupErr := s.extensions.UserForSession(r.Context(), cookie.Value)
+				if lookupErr == nil {
+					claims = map[string]any{"sub": user.ID, "email": user.Email, "name": user.Name, "role": user.Role}
+				}
+			}
 		}
-		if _, err := s.jwt.Verify(tok); err != nil {
+		if claims == nil {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
 		}
-		next(w, r)
+		next(w, r.WithContext(context.WithValue(r.Context(), claimsContextKey{}, map[string]any(claims))))
 	}
+}
+
+type claimsContextKey struct{}
+
+func (s *Server) oidcClient() oidc.Client {
+	return oidc.Client{Issuer: s.cfg.Auth.OIDCIssuer, ClientID: s.cfg.Auth.OIDCClientID, ClientSecret: s.cfg.Auth.OIDCSecret, RedirectURL: s.cfg.Auth.OIDCRedirect}
+}
+
+func (s *Server) loginURL(failed bool) string {
+	target := strings.TrimRight(s.cfg.Auth.OIDCConsole, "/") + "/"
+	if failed {
+		target += "?login=failed"
+	}
+	return target
+}
+
+func (s *Server) oidcLogin(w http.ResponseWriter, r *http.Request) {
+	if s.cfg.Auth.OIDCIssuer == "" {
+		http.Error(w, "Keycloak sign-in is not configured", http.StatusServiceUnavailable)
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+	defer cancel()
+	client := s.oidcClient()
+	provider, err := client.Discover(ctx)
+	if err != nil {
+		s.log.Warn("Keycloak discovery failed", zap.Error(err))
+		http.Error(w, "sign-in provider is unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	state, err := oidc.RandomString(32)
+	if err != nil {
+		http.Error(w, "unable to start sign-in", http.StatusInternalServerError)
+		return
+	}
+	nonce, err := oidc.RandomString(32)
+	if err != nil {
+		http.Error(w, "unable to start sign-in", http.StatusInternalServerError)
+		return
+	}
+	verifier, err := oidc.RandomString(48)
+	if err != nil {
+		http.Error(w, "unable to start sign-in", http.StatusInternalServerError)
+		return
+	}
+	s.oidcMu.Lock()
+	now := time.Now()
+	for key, value := range s.oidcStates {
+		if now.After(value.expiresAt) {
+			delete(s.oidcStates, key)
+		}
+	}
+	s.oidcStates[state] = oidcAuthState{nonce: nonce, verifier: verifier, expiresAt: now.Add(5 * time.Minute)}
+	s.oidcMu.Unlock()
+	http.SetCookie(w, &http.Cookie{Name: "echopbx_oidc_state", Value: state, Path: "/v1/auth/callback", HttpOnly: true, Secure: s.secureCookiesEnabled(), SameSite: http.SameSiteLaxMode, MaxAge: 300})
+	http.Redirect(w, r, client.AuthorizationURL(provider, state, nonce, verifier), http.StatusFound)
+}
+
+func (s *Server) oidcCallback(w http.ResponseWriter, r *http.Request) {
+	clearOIDCCookie := func() {
+		http.SetCookie(w, &http.Cookie{Name: "echopbx_oidc_state", Value: "", Path: "/v1/auth/callback", HttpOnly: true, Secure: s.secureCookiesEnabled(), SameSite: http.SameSiteLaxMode, MaxAge: -1})
+	}
+	if r.URL.Query().Get("error") != "" {
+		clearOIDCCookie()
+		http.Redirect(w, r, s.loginURL(true), http.StatusFound)
+		return
+	}
+	cookie, cookieErr := r.Cookie("echopbx_oidc_state")
+	state, code := r.URL.Query().Get("state"), r.URL.Query().Get("code")
+	if cookieErr != nil || len(state) < 32 || state != cookie.Value || len(code) == 0 || len(code) > 2048 {
+		clearOIDCCookie()
+		http.Redirect(w, r, s.loginURL(true), http.StatusFound)
+		return
+	}
+	s.oidcMu.Lock()
+	request, found := s.oidcStates[state]
+	delete(s.oidcStates, state)
+	s.oidcMu.Unlock()
+	clearOIDCCookie()
+	if !found || time.Now().After(request.expiresAt) {
+		http.Redirect(w, r, s.loginURL(true), http.StatusFound)
+		return
+	}
+	if s.extensions == nil {
+		http.Error(w, "authentication service unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	defer cancel()
+	client := s.oidcClient()
+	provider, err := client.Discover(ctx)
+	if err != nil {
+		s.log.Warn("Keycloak discovery failed during callback", zap.Error(err))
+		http.Redirect(w, r, s.loginURL(true), http.StatusFound)
+		return
+	}
+	identity, err := client.Exchange(ctx, provider, code, request.verifier, request.nonce)
+	if err != nil {
+		s.log.Warn("Keycloak token validation failed", zap.Error(err))
+		http.Redirect(w, r, s.loginURL(true), http.StatusFound)
+		return
+	}
+	user, err := s.extensions.LinkOIDCIdentity(ctx, identity.Subject, identity.Email, identity.Name, identity.EmailVerified)
+	if err != nil {
+		if !errors.Is(err, extensions.ErrOIDCUserNotLinked) {
+			s.log.Warn("Keycloak account linking failed", zap.Error(err))
+		}
+		http.Redirect(w, r, s.loginURL(true), http.StatusFound)
+		return
+	}
+	sessionToken, err := s.extensions.CreateSession(ctx, user.ID, identity.IDToken)
+	if err != nil {
+		s.log.Warn("create OIDC session failed", zap.Error(err))
+		http.Redirect(w, r, s.loginURL(true), http.StatusFound)
+		return
+	}
+	http.SetCookie(w, &http.Cookie{Name: "echopbx_session", Value: sessionToken, Path: "/", HttpOnly: true, Secure: s.secureCookiesEnabled(), SameSite: http.SameSiteLaxMode, MaxAge: 8 * 60 * 60})
+	if len(identity.IDToken) <= 3800 {
+		http.SetCookie(w, &http.Cookie{Name: "echopbx_oidc_id_token", Value: identity.IDToken, Path: "/v1/auth/logout", HttpOnly: true, Secure: s.secureCookiesEnabled(), SameSite: http.SameSiteLaxMode, MaxAge: 8 * 60 * 60})
+	}
+	http.Redirect(w, r, s.loginURL(false), http.StatusFound)
+}
+
+func (s *Server) login(w http.ResponseWriter, r *http.Request) {
+	if s.cfg.Auth.OIDCIssuer != "" || !s.cfg.HTTP.DevMode {
+		http.Error(w, "use Keycloak sign-in", http.StatusNotFound)
+		return
+	}
+	if s.extensions == nil {
+		http.Error(w, "authentication service unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	if !s.allowedBrowserOrigin(r) {
+		http.Error(w, "origin denied", http.StatusForbidden)
+		return
+	}
+	clientIP := s.clientAddress(r)
+	if !s.allowLoginAttempt(clientIP, time.Now()) {
+		w.Header().Set("Retry-After", "60")
+		http.Error(w, "too many login attempts", http.StatusTooManyRequests)
+		return
+	}
+	var input struct {
+		Email    string `json:"email"`
+		Password string `json:"password"`
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 8192)
+	decoder := json.NewDecoder(r.Body)
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&input); err != nil || len(input.Email) > 254 || len(input.Password) == 0 || len(input.Password) > 72 {
+		http.Error(w, "invalid credentials", http.StatusUnauthorized)
+		return
+	}
+	user, ok, err := s.extensions.Authenticate(r.Context(), input.Email, input.Password)
+	if err != nil {
+		s.log.Warn("login lookup failed", zap.Error(err))
+		http.Error(w, "authentication unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	if !ok {
+		http.Error(w, "invalid email or password", http.StatusUnauthorized)
+		return
+	}
+	s.clearLoginAttempts(clientIP)
+	token, err := s.extensions.CreateSession(r.Context(), user.ID, "")
+	if err != nil {
+		s.log.Warn("create session failed", zap.Error(err))
+		http.Error(w, "authentication unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	http.SetCookie(w, &http.Cookie{Name: "echopbx_session", Value: token, Path: "/", HttpOnly: true, Secure: s.secureCookiesEnabled(), SameSite: http.SameSiteLaxMode, MaxAge: 8 * 60 * 60})
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(user)
+}
+
+func (s *Server) clientAddress(r *http.Request) string {
+	if s.isTrustedProxy(r.RemoteAddr) {
+		forwarded := r.Header.Values("X-Forwarded-For")
+		if len(forwarded) == 1 && !strings.Contains(forwarded[0], ",") {
+			if ip := net.ParseIP(strings.TrimSpace(forwarded[0])); ip != nil {
+				return ip.String()
+			}
+		}
+	}
+	return remoteAddressHost(r.RemoteAddr)
+}
+
+func remoteAddressHost(remote string) string {
+	host, _, err := net.SplitHostPort(remote)
+	if err == nil {
+		return host
+	}
+	return remote
+}
+func (s *Server) allowLoginAttempt(ip string, now time.Time) bool {
+	s.loginMu.Lock()
+	defer s.loginMu.Unlock()
+	cutoff := now.Add(-time.Minute)
+	recent := make([]time.Time, 0, 6)
+	for _, at := range s.loginAttempts[ip] {
+		if at.After(cutoff) {
+			recent = append(recent, at)
+		}
+	}
+	if len(recent) >= 6 {
+		s.loginAttempts[ip] = recent
+		return false
+	}
+	if len(s.loginAttempts) > 4096 {
+		for key, attempts := range s.loginAttempts {
+			if len(attempts) == 0 || attempts[len(attempts)-1].Before(cutoff) {
+				delete(s.loginAttempts, key)
+			}
+		}
+	}
+	recent = append(recent, now)
+	s.loginAttempts[ip] = recent
+	return true
+}
+func (s *Server) clearLoginAttempts(ip string) {
+	s.loginMu.Lock()
+	delete(s.loginAttempts, ip)
+	s.loginMu.Unlock()
+}
+
+func (s *Server) logout(w http.ResponseWriter, r *http.Request) {
+	// Browsers commonly omit Origin on same-origin GETs. When present it must
+	// match the configured console origin; cross-origin reads are additionally
+	// blocked by the same-origin/CORS policy and the session cookie is same-site.
+	if (r.Header.Get("Origin") != "" && !s.allowedBrowserOrigin(r)) || (r.Header.Get("Origin") == "" && !s.allowedSameOriginBrowserRequest(r)) {
+		http.Error(w, "origin denied", http.StatusForbidden)
+		return
+	}
+	idTokenHint := ""
+	if idToken, err := r.Cookie("echopbx_oidc_id_token"); err == nil {
+		idTokenHint = idToken.Value
+	}
+	if c, err := r.Cookie("echopbx_session"); err == nil && s.extensions != nil {
+		if hint, err := s.extensions.OIDCLogoutHint(r.Context(), c.Value); err != nil {
+			s.log.Warn("load OIDC logout hint failed", zap.Error(err))
+		} else if hint != "" {
+			idTokenHint = hint
+		}
+		if err := s.extensions.DeleteSession(r.Context(), c.Value); err != nil {
+			s.log.Warn("delete application session during logout failed", zap.Error(err))
+		}
+	}
+	http.SetCookie(w, &http.Cookie{Name: "echopbx_session", Value: "", Path: "/", HttpOnly: true, Secure: s.secureCookiesEnabled(), SameSite: http.SameSiteLaxMode, MaxAge: -1})
+	http.SetCookie(w, &http.Cookie{Name: "echopbx_oidc_id_token", Value: "", Path: "/v1/auth/logout", HttpOnly: true, Secure: s.secureCookiesEnabled(), SameSite: http.SameSiteLaxMode, MaxAge: -1})
+	consoleURL := s.logoutConsoleURL(r)
+	loginURL := strings.TrimRight(consoleURL, "/") + "/login"
+	if s.cfg.Auth.OIDCIssuer == "" {
+		http.Redirect(w, r, loginURL, http.StatusSeeOther)
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+	defer cancel()
+	provider, err := s.oidcClient().Discover(ctx)
+	if err == nil && provider.EndSessionEndpoint != "" {
+		logoutURL, parseErr := keycloakLogoutURL(provider.EndSessionEndpoint, s.cfg.Auth.OIDCClientID, loginURL, idTokenHint)
+		if parseErr == nil {
+			http.Redirect(w, r, logoutURL, http.StatusSeeOther)
+			return
+		}
+	}
+	if err != nil {
+		s.log.Warn("OIDC discovery failed during logout; ending local session only", zap.Error(err))
+	}
+	http.Redirect(w, r, loginURL, http.StatusSeeOther)
+}
+
+// keycloakLogoutURL builds an RP-initiated logout. id_token_hint lets Keycloak
+// end the SSO session even when the browser does not send the identity cookie.
+func keycloakLogoutURL(endpoint, clientID, postLogout, idToken string) (string, error) {
+	logoutURL, err := url.Parse(endpoint)
+	if err != nil || logoutURL.Scheme == "" || logoutURL.Host == "" {
+		return "", errors.New("invalid end session endpoint")
+	}
+	query := logoutURL.Query()
+	query.Set("client_id", clientID)
+	if idToken != "" {
+		query.Set("id_token_hint", idToken)
+	}
+	query.Set("post_logout_redirect_uri", postLogout)
+	logoutURL.RawQuery = query.Encode()
+	return logoutURL.String(), nil
+}
+
+// logoutConsoleURL keeps the redirect on the same local hostname the user
+// opened. This matters because localhost and 127.0.0.1 have separate cookies.
+func (s *Server) logoutConsoleURL(r *http.Request) string {
+	if origin := r.Header.Get("Origin"); origin != "" && s.allowedBrowserOrigin(r) {
+		return strings.TrimRight(origin, "/")
+	}
+	if referrer, err := url.Parse(r.Referer()); err == nil && referrer.Scheme != "" && referrer.Host != "" && referrer.User == nil {
+		origin := referrer.Scheme + "://" + referrer.Host
+		for _, allowed := range s.cfg.HTTP.AllowedOrigins {
+			if origin == allowed {
+				return origin
+			}
+		}
+	}
+	return strings.TrimRight(s.cfg.Auth.OIDCConsole, "/")
+}
+
+func (s *Server) allowedBrowserOrigin(r *http.Request) bool {
+	origin := r.Header.Get("Origin")
+	for _, allowed := range s.cfg.HTTP.AllowedOrigins {
+		if origin != "" && origin == allowed {
+			return true
+		}
+	}
+	return false
+}
+
+// allowedSameOriginBrowserRequest handles sensitive same-origin GET requests,
+// which browsers may send without an Origin header. Fetch Metadata is preferred;
+// Referer is a fallback for browsers that do not send Sec-Fetch-Site.
+func (s *Server) allowedSameOriginBrowserRequest(r *http.Request) bool {
+	if origin := r.Header.Get("Origin"); origin != "" {
+		return s.allowedBrowserOrigin(r)
+	}
+	if site := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site"))); site != "" {
+		return site == "same-origin"
+	}
+	referrer, err := url.Parse(r.Referer())
+	if err != nil || referrer.Scheme == "" || referrer.Host == "" || referrer.User != nil {
+		return false
+	}
+	referrerOrigin := referrer.Scheme + "://" + referrer.Host
+	for _, allowed := range s.cfg.HTTP.AllowedOrigins {
+		if referrerOrigin == allowed {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Server) secureCookiesEnabled() bool {
+	return s.cfg.HTTP.TLS.Enabled || len(s.cfg.HTTP.TrustedProxyCIDRs) > 0
+}
+
+// isSecureRequest trusts forwarded HTTPS only when the immediate peer is an
+// explicitly configured proxy. Never trust X-Forwarded-Proto from browsers.
+func (s *Server) isSecureRequest(r *http.Request) bool {
+	if r.TLS != nil {
+		return true
+	}
+	if !s.isTrustedProxy(r.RemoteAddr) {
+		return false
+	}
+	forwardedProto := r.Header.Values("X-Forwarded-Proto")
+	return len(forwardedProto) == 1 && forwardedProto[0] == "https"
+}
+
+func (s *Server) isTrustedProxy(remote string) bool {
+	host, _, err := net.SplitHostPort(remote)
+	if err != nil {
+		host = remote
+	}
+	ip := net.ParseIP(host)
+	if ip == nil {
+		return false
+	}
+	for _, cidr := range s.cfg.HTTP.TrustedProxyCIDRs {
+		_, network, err := net.ParseCIDR(cidr)
+		if err == nil && network.Contains(ip) {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Server) secureTransportAllowed(r *http.Request) bool {
+	return s.isSecureRequest(r) || (s.cfg.HTTP.DevMode && remoteIsLoopback(r.RemoteAddr))
+}
+
+// sipWebSocketProxy keeps browser SIP signaling on the EchoPBX edge. The
+// browser never receives or dials the private Asterisk WebSocket address.
+func (s *Server) sipWebSocketProxy(w http.ResponseWriter, r *http.Request) {
+	if !s.secureTransportAllowed(r) {
+		http.Error(w, "secure transport required", http.StatusForbidden)
+		return
+	}
+	if !s.allowedBrowserOrigin(r) {
+		http.Error(w, "origin denied", http.StatusForbidden)
+		return
+	}
+	if !websocket.IsWebSocketUpgrade(r) || !hasWebSocketProtocol(r, "sip") {
+		http.Error(w, "SIP WebSocket subprotocol required", http.StatusBadRequest)
+		return
+	}
+	if s.assignedExtensions == nil {
+		http.Error(w, "softphone service unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	claims, _ := r.Context().Value(claimsContextKey{}).(map[string]any)
+	userID, _ := claims["sub"].(string)
+	if !uuidPattern.MatchString(userID) {
+		http.Error(w, "valid user session required", http.StatusUnauthorized)
+		return
+	}
+	assigned, err := s.assignedExtensions.ListProvisionedForUser(r.Context(), userID)
+	if err != nil {
+		s.log.Warn("load assigned phone extensions for SIP proxy failed", zap.Error(err))
+		http.Error(w, "unable to verify phone extension access", http.StatusInternalServerError)
+		return
+	}
+	if len(assigned) == 0 {
+		http.Error(w, "an active assigned extension is required for SIP signaling", http.StatusForbidden)
+		return
+	}
+	upstreamURL := s.cfg.Asterisk.SIPWebSocketURL
+	if upstreamURL == "" {
+		http.Error(w, "SIP signaling proxy is not configured", http.StatusServiceUnavailable)
+		return
+	}
+
+	upstream, err := url.Parse(upstreamURL)
+	if err != nil {
+		s.log.Error("invalid Asterisk SIP WebSocket upstream", zap.Error(err))
+		http.Error(w, "SIP signaling proxy is unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+	upstreamConn, err := s.dialSIPWebSocket(ctx, upstream.String())
+	cancel()
+	if err != nil {
+		s.log.Warn("Asterisk SIP WebSocket dial failed", zap.Error(err))
+		http.Error(w, "SIP signaling upstream is unavailable", http.StatusBadGateway)
+		return
+	}
+
+	upgrader := websocket.Upgrader{
+		Subprotocols: []string{"sip"},
+		CheckOrigin:  func(req *http.Request) bool { return s.allowedBrowserOrigin(req) },
+	}
+	clientConn, err := upgrader.Upgrade(w, r, nil)
+	if err != nil {
+		_ = upstreamConn.Close()
+		return
+	}
+	proxyWebSocketPair(clientConn, upstreamConn)
+}
+
+func (s *Server) dialSIPWebSocket(ctx context.Context, endpoint string) (*websocket.Conn, error) {
+	if s.sipWebSocketDial != nil {
+		return s.sipWebSocketDial(ctx, endpoint)
+	}
+	dialer := websocket.Dialer{
+		HandshakeTimeout: 5 * time.Second,
+		Subprotocols:     []string{"sip"},
+		TLSClientConfig:  &tls.Config{MinVersion: tls.VersionTLS12},
+	}
+	// Do not forward the browser's Origin or credentials to the private Asterisk hop.
+	conn, _, err := dialer.DialContext(ctx, endpoint, nil)
+	return conn, err
+}
+
+func hasWebSocketProtocol(r *http.Request, protocol string) bool {
+	for _, value := range websocket.Subprotocols(r) {
+		if value == protocol {
+			return true
+		}
+	}
+	return false
+}
+
+func proxyWebSocketPair(client, upstream *websocket.Conn) {
+	const maxSIPMessage = 1 << 20
+	client.SetReadLimit(maxSIPMessage)
+	upstream.SetReadLimit(maxSIPMessage)
+	client.SetPingHandler(func(data string) error {
+		return upstream.WriteControl(websocket.PingMessage, []byte(data), time.Now().Add(10*time.Second))
+	})
+	upstream.SetPingHandler(func(data string) error {
+		return client.WriteControl(websocket.PingMessage, []byte(data), time.Now().Add(10*time.Second))
+	})
+	client.SetPongHandler(func(data string) error {
+		return upstream.WriteControl(websocket.PongMessage, []byte(data), time.Now().Add(10*time.Second))
+	})
+	upstream.SetPongHandler(func(data string) error {
+		return client.WriteControl(websocket.PongMessage, []byte(data), time.Now().Add(10*time.Second))
+	})
+
+	copyFrames := func(dst, src *websocket.Conn, done chan<- error) {
+		for {
+			messageType, payload, err := src.ReadMessage()
+			if err != nil {
+				done <- err
+				return
+			}
+			if err := dst.WriteMessage(messageType, payload); err != nil {
+				done <- err
+				return
+			}
+		}
+	}
+	done := make(chan error, 2)
+	go copyFrames(upstream, client, done)
+	go copyFrames(client, upstream, done)
+	<-done
+	_ = client.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""), time.Now().Add(time.Second))
+	_ = upstream.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""), time.Now().Add(time.Second))
+	_ = client.Close()
+	_ = upstream.Close()
+}
+
+type softphoneConfigResponse struct {
+	ExtensionID           string             `json:"extensionId"`
+	Extension             string             `json:"extension"`
+	WebSocketURL          string             `json:"websocketUrl"`
+	SIPURI                string             `json:"sipUri"`
+	AuthorizationUsername string             `json:"authorizationUsername"`
+	AuthorizationPassword string             `json:"authorizationPassword"`
+	TURNServers           []config.ICEServer `json:"turnServers"`
+}
+
+func (s *Server) softphoneTURNServers(userID, extensionID string) ([]config.ICEServer, error) {
+	servers := make([]config.ICEServer, len(s.cfg.Softphone.TURNServers))
+	for i, configured := range s.cfg.Softphone.TURNServers {
+		servers[i] = configured
+		servers[i].URLs = append([]string(nil), configured.URLs...)
+	}
+	if s.cfg.Softphone.TURNSharedSecret == "" {
+		return servers, nil
+	}
+	ttl := s.cfg.Softphone.TURNCredentialTTLSeconds
+	if ttl == 0 {
+		ttl = 8 * 60 * 60
+	}
+	subject := fmt.Sprintf("echopbx-%s-%s", userID, extensionID)
+	username, credential, err := secrets.TURNRESTCredential(
+		[]byte(s.cfg.Softphone.TURNSharedSecret), subject, time.Now().Add(time.Duration(ttl)*time.Second),
+	)
+	if err != nil {
+		return nil, err
+	}
+	for i := range servers {
+		servers[i].Username = username
+		servers[i].Credential = credential
+	}
+	return servers, nil
+}
+
+func (s *Server) softphoneConfig(w http.ResponseWriter, r *http.Request) {
+	if s.assignedExtensions == nil {
+		http.Error(w, "softphone service unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	// SIP digest credentials are secrets. Only serve them over TLS, except for
+	// the explicitly loopback-bound local development server.
+	if !s.secureTransportAllowed(r) {
+		http.Error(w, "secure transport required", http.StatusForbidden)
+		return
+	}
+	if !s.allowedSameOriginBrowserRequest(r) {
+		http.Error(w, "origin denied", http.StatusForbidden)
+		return
+	}
+	claims, _ := r.Context().Value(claimsContextKey{}).(map[string]any)
+	userID, _ := claims["sub"].(string)
+	extensionID := chi.URLParam(r, "extensionID")
+	if !uuidPattern.MatchString(userID) || !uuidPattern.MatchString(extensionID) {
+		http.Error(w, "invalid user or extension id", http.StatusBadRequest)
+		return
+	}
+	extension, err := s.assignedExtensions.AssignedForUser(r.Context(), userID, extensionID)
+	if err == sql.ErrNoRows {
+		http.NotFound(w, r)
+		return
+	}
+	if err != nil {
+		s.log.Warn("load assigned phone extension failed", zap.Error(err))
+		http.Error(w, "unable to load extension", http.StatusInternalServerError)
+		return
+	}
+	var credential config.SIPCredential
+	configured := false
+	if s.cfg.HTTP.DevMode {
+		credential, configured = s.cfg.Softphone.Credentials[extension.Number]
+	}
+	if s.softphoneCredentials != nil && s.secretBox != nil {
+		persistedExtension, persisted, credentialErr := s.softphoneCredentials.AssignedSoftphoneCredential(r.Context(), userID, extensionID)
+		if credentialErr == nil {
+			password, decryptErr := s.secretBox.Open(persisted.Ciphertext)
+			if decryptErr != nil {
+				s.log.Warn("decrypt extension SIP credential failed", zap.Error(decryptErr))
+				http.Error(w, "softphone credential is unavailable", http.StatusServiceUnavailable)
+				return
+			}
+			extension = persistedExtension
+			credential = config.SIPCredential{Username: persisted.Username, Password: string(password)}
+			for i := range password {
+				password[i] = 0
+			}
+			configured = true
+		} else if !errors.Is(credentialErr, sql.ErrNoRows) {
+			s.log.Warn("load encrypted extension SIP credential failed", zap.Error(credentialErr))
+			http.Error(w, "softphone credential is unavailable", http.StatusServiceUnavailable)
+			return
+		}
+	}
+	if s.cfg.Softphone.WebSocketURL == "" || s.cfg.Softphone.SIPDomain == "" || s.cfg.Asterisk.SIPWebSocketURL == "" || !configured {
+		http.Error(w, "softphone is not configured for this extension", http.StatusServiceUnavailable)
+		return
+	}
+	turnServers, err := s.softphoneTURNServers(userID, extension.ID)
+	if err != nil {
+		s.log.Warn("mint TURN credentials failed", zap.Error(err))
+		http.Error(w, "softphone media relay credentials are unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store, private")
+	w.Header().Set("Pragma", "no-cache")
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(softphoneConfigResponse{
+		ExtensionID: extension.ID, Extension: extension.Number,
+		WebSocketURL:          s.cfg.Softphone.WebSocketURL,
+		SIPURI:                "sip:" + credential.Username + "@" + s.cfg.Softphone.SIPDomain,
+		AuthorizationUsername: credential.Username, AuthorizationPassword: credential.Password,
+		TURNServers: turnServers,
+	})
+}
+
+var uuidPattern = regexp.MustCompile(`(?i)^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`)
+
+func (s *Server) requireAdmin(w http.ResponseWriter, r *http.Request) bool {
+	claims, _ := r.Context().Value(claimsContextKey{}).(map[string]any)
+	role, _ := claims["role"].(string)
+	if role != "owner" && role != "admin" {
+		http.Error(w, "administrator role required", http.StatusForbidden)
+		return false
+	}
+	return true
+}
+
+func (s *Server) requireExtensionAdmin(w http.ResponseWriter, r *http.Request) (string, string, bool) {
+	claims, _ := r.Context().Value(claimsContextKey{}).(map[string]any)
+	actor, _ := claims["sub"].(string)
+	if !s.requireAdmin(w, r) {
+		return "", "", false
+	}
+	userID, extensionID := chi.URLParam(r, "userID"), chi.URLParam(r, "extensionID")
+	if !uuidPattern.MatchString(actor) || !uuidPattern.MatchString(userID) || !uuidPattern.MatchString(extensionID) {
+		http.Error(w, "invalid user or extension id", http.StatusBadRequest)
+		return "", "", false
+	}
+	return userID, extensionID, true
+}
+
+func (s *Server) assignExtension(w http.ResponseWriter, r *http.Request) {
+	if !s.requireConfigOrigin(w, r, false) {
+		return
+	}
+	if s.extensions == nil {
+		http.Error(w, "extension service unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	userID, extensionID, ok := s.requireExtensionAdmin(w, r)
+	if !ok {
+		return
+	}
+	claims, _ := r.Context().Value(claimsContextKey{}).(map[string]any)
+	actor, _ := claims["sub"].(string)
+	created, err := s.extensions.Assign(r.Context(), userID, extensionID, actor)
+	if err != nil {
+		s.log.Warn("assign extension failed", zap.Error(err))
+		http.Error(w, "unable to assign extension", http.StatusInternalServerError)
+		return
+	}
+	if !created {
+		http.Error(w, "assignment already exists or user/extension is unavailable", http.StatusConflict)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) unassignExtension(w http.ResponseWriter, r *http.Request) {
+	if !s.requireConfigOrigin(w, r, false) {
+		return
+	}
+	if s.extensions == nil {
+		http.Error(w, "extension service unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	userID, extensionID, ok := s.requireExtensionAdmin(w, r)
+	if !ok {
+		return
+	}
+	deleted, err := s.extensions.Unassign(r.Context(), userID, extensionID)
+	if err != nil {
+		s.log.Warn("unassign extension failed", zap.Error(err))
+		http.Error(w, "unable to unassign extension", http.StatusInternalServerError)
+		return
+	}
+	if !deleted {
+		http.NotFound(w, r)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func remoteIsLoopback(remote string) bool {
+	host, _, err := net.SplitHostPort(remote)
+	if err != nil {
+		host = remote
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
