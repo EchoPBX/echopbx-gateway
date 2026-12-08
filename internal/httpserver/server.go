@@ -99,23 +99,16 @@ func (s *Server) routes() {
 		_, _ = w.Write([]byte("ok"))
 	})
 
-	// This unauthenticated endpoint exists only for a local development UI.
-	// Config validation guarantees the server itself is loopback-bound in dev mode.
+	// The desk polls this after sign-in. The development route below stays
+	// unauthenticated and loopback-only so a laptop can see the same payload
+	// before a session exists.
+	s.r.Get("/v1/status", s.auth(s.writeServiceStatus))
 	s.r.Get("/v1/dev/status", func(w http.ResponseWriter, r *http.Request) {
 		if !s.cfg.HTTP.DevMode || !remoteIsLoopback(r.RemoteAddr) {
 			http.NotFound(w, r)
 			return
 		}
-		status := map[string]any{"service": "running", "time": time.Now().UTC()}
-		if s.serviceStatus != nil {
-			if details, ok := s.serviceStatus().(map[string]any); ok {
-				for key, value := range details {
-					status[key] = value
-				}
-			}
-		}
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(status)
+		s.writeServiceStatus(w, r)
 	})
 
 	s.r.Get("/v1/info", s.auth(func(w http.ResponseWriter, r *http.Request) {
@@ -313,6 +306,19 @@ func (s *Server) routes() {
 			}
 		}
 	})
+}
+
+func (s *Server) writeServiceStatus(w http.ResponseWriter, _ *http.Request) {
+	status := map[string]any{"service": "running", "time": time.Now().UTC()}
+	if s.serviceStatus != nil {
+		if details, ok := s.serviceStatus().(map[string]any); ok {
+			for key, value := range details {
+				status[key] = value
+			}
+		}
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(status)
 }
 
 func (s *Server) auth(next http.HandlerFunc) http.HandlerFunc {

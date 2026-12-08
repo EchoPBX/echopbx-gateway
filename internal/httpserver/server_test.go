@@ -64,6 +64,34 @@ func TestDevelopmentStatusIsLoopbackOnly(t *testing.T) {
 	}
 }
 
+func TestProductionStatusRequiresASession(t *testing.T) {
+	cfg := &config.Config{}
+	s := New(cfg, zap.NewNop(), events.NewBus())
+	s.SetServiceStatus(func() any {
+		return map[string]any{"asterisk_ari": map[string]string{"state": "connected"}}
+	})
+
+	anonymous := httptest.NewRecorder()
+	s.Router().ServeHTTP(anonymous, httptest.NewRequest(http.MethodGet, "/v1/status", nil))
+	if anonymous.Code != http.StatusUnauthorized {
+		t.Fatalf("anonymous status code = %d, want 401", anonymous.Code)
+	}
+
+	recorder := httptest.NewRecorder()
+	s.writeServiceStatus(recorder, httptest.NewRequest(http.MethodGet, "/v1/status", nil))
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("status payload code = %d", recorder.Code)
+	}
+	var body map[string]any
+	if err := json.Unmarshal(recorder.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	ari, ok := body["asterisk_ari"].(map[string]any)
+	if !ok || ari["state"] != "connected" {
+		t.Fatalf("status payload = %#v", body)
+	}
+}
+
 func TestLogoutAllowsGuardedSameOriginNavigation(t *testing.T) {
 	cfg := &config.Config{}
 	cfg.HTTP.DevMode = true
