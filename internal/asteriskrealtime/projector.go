@@ -9,7 +9,9 @@ import (
 	"fmt"
 	"net"
 	"net/url"
+	"regexp"
 	"strconv"
+	"strings"
 
 	"github.com/EchoPBX/echopbx-gateway/internal/config"
 	"github.com/lib/pq"
@@ -25,6 +27,10 @@ type Endpoint struct {
 	Password  string
 	Transport string
 	Context   string
+	// SkipDialplan leaves an existing EchoPBX route in place. Extension
+	// provisioning uses it once EchoPBX, rather than this projector, owns the
+	// route for that number.
+	SkipDialplan bool
 }
 
 type DialplanRule struct {
@@ -144,6 +150,54 @@ func (p *Projector) ListDialplan(ctx context.Context) ([]DialplanRule, error) {
 	return rules, rows.Err()
 }
 
+type DialplanPriority struct {
+	Priority int
+	App      string
+	AppData  string
+}
+
+var publishedApp = map[string]struct{}{
+	"Answer": {}, "Dial": {}, "Playback": {}, "Wait": {}, "Hangup": {}, "Goto": {}, "NoOp": {},
+}
+var publishedAppData = regexp.MustCompile(`^[A-Za-z0-9_./,@'+*# -]{0,120}$`)
+
+// ReplaceDialplan replaces every priority for one EchoPBX-owned number.
+// An empty list removes the route. Applications outside the editor's set are refused.
+func (p *Projector) ReplaceDialplan(ctx context.Context, contextName, extension string, priorities []DialplanPriority) error {
+	if !p.Ready() {
+		return sql.ErrConnDone
+	}
+	if !strings.HasPrefix(contextName, "echopbx-") || extension == "" || strings.ContainsAny(contextName+extension, " \t\r\n;") {
+		return errors.New("refusing to write a dialplan outside an EchoPBX route")
+	}
+	for i, priority := range priorities {
+		if priority.Priority != i+1 {
+			return errors.New("dialplan priorities must be continuous from 1")
+		}
+		if _, ok := publishedApp[priority.App]; !ok || !publishedAppData.MatchString(priority.AppData) {
+			return errors.New("refusing to publish an unsupported dialplan application")
+		}
+	}
+	tx, err := p.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err = tx.ExecContext(ctx, `DELETE FROM extensions WHERE context=$1 AND exten=$2`, contextName, extension); err != nil {
+		return err
+	}
+	for _, priority := range priorities {
+		if _, err = tx.ExecContext(ctx, `INSERT INTO extensions (context, exten, priority, app, appdata) VALUES ($1,$2,$3,$4,$5)`, contextName, extension, priority.Priority, priority.App, priority.AppData); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+func (p *Projector) DeleteDialplan(ctx context.Context, contextName, extension string) error {
+	return p.ReplaceDialplan(ctx, contextName, extension, nil)
+}
+
 // ProvisionEndpoint upserts the endpoint, AOR, and inbound auth as a single
 // transaction. Boolean-like Asterisk Realtime enum values are sent as the
 // string values used by Asterisk's generated schema ("yes"/"no"). The WSS
@@ -235,8 +289,10 @@ func (p *Projector) ProvisionEndpoint(ctx context.Context, endpoint Endpoint) er
 	if err = ensureSingleRow(result); err != nil {
 		return err
 	}
-	if err = ensureDialplanRoute(ctx, tx, endpoint); err != nil {
-		return err
+	if !endpoint.SkipDialplan {
+		if err = ensureDialplanRoute(ctx, tx, endpoint); err != nil {
+			return err
+		}
 	}
 	return tx.Commit()
 }
@@ -317,7 +373,8 @@ func (p *Projector) RemoveEndpoint(ctx context.Context, endpointID string) error
 			return err
 		}
 	}
-	if _, err := tx.ExecContext(ctx, `DELETE FROM extensions WHERE left(context,8)='echopbx-' AND appdata=$1`, "PJSIP/"+endpointID); err != nil {
+	dialTarget := "PJSIP/" + endpointID
+	if _, err := tx.ExecContext(ctx, `DELETE FROM extensions WHERE left(context,8)='echopbx-' AND (appdata=$1 OR left(appdata, char_length($1)+1)=$1 || ',')`, dialTarget); err != nil {
 		return err
 	}
 	return tx.Commit()

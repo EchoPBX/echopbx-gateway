@@ -137,7 +137,7 @@ func (s *Server) deleteExtension(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid extension id", http.StatusBadRequest)
 		return
 	}
-	endpointID, err := s.extensions.ExtensionEndpointID(r.Context(), extensionID)
+	number, endpointID, err := s.extensions.ExtensionIdentity(r.Context(), extensionID)
 	if errors.Is(err, sql.ErrNoRows) {
 		http.NotFound(w, r)
 		return
@@ -154,6 +154,11 @@ func (s *Server) deleteExtension(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	if err := s.retireExtensionRoute(r.Context(), number, endpointID); err != nil && !missingDialplanTable(err) {
+		s.log.Warn("remove extension dialplan failed", zap.String("extension", number), zap.Error(err))
+		http.Error(w, "unable to remove the extension route", http.StatusBadGateway)
+		return
+	}
 	deleted, err := s.extensions.DeleteExtension(r.Context(), extensionID)
 	if err != nil {
 		s.log.Warn("delete extension failed", zap.Error(err))
@@ -165,24 +170,6 @@ func (s *Server) deleteExtension(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
-}
-
-func (s *Server) listDialplan(w http.ResponseWriter, r *http.Request) {
-	if !s.requireAdmin(w, r) {
-		return
-	}
-	if s.realtimeProjector == nil {
-		http.Error(w, "Asterisk Realtime database is not configured", http.StatusServiceUnavailable)
-		return
-	}
-	rules, err := s.realtimeProjector.ListDialplan(r.Context())
-	if err != nil {
-		s.log.Warn("list EchoPBX Realtime dialplan failed", zap.Error(err))
-		http.Error(w, "unable to load EchoPBX dialplan", http.StatusServiceUnavailable)
-		return
-	}
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(rules)
 }
 
 func (s *Server) projectExtension(ctx context.Context, extensionID string) error {
@@ -202,11 +189,23 @@ func (s *Server) projectExtension(ctx context.Context, extensionID string) error
 			password[i] = 0
 		}
 	}()
+	phoneContext := s.cfg.AsteriskRealtime.PJSIPContext
+	existing, err := s.extensions.GetDialplanRoute(ctx, phoneContext, data.Extension)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) && !missingDialplanTable(err) {
+		return err
+	}
+	hasRoute := err == nil
 	if err := s.realtimeProjector.ProvisionEndpoint(ctx, asteriskrealtime.Endpoint{
 		ID: data.EndpointID, Extension: data.Extension, Username: data.Username, Password: string(password),
-		Transport: s.cfg.AsteriskRealtime.PJSIPTransport,
-		Context:   s.cfg.AsteriskRealtime.PJSIPContext,
+		Transport: s.cfg.AsteriskRealtime.PJSIPTransport, Context: phoneContext, SkipDialplan: hasRoute,
 	}); err != nil {
+		return err
+	}
+	if hasRoute {
+		if err := s.publishDialplan(ctx, existing); err != nil {
+			return err
+		}
+	} else if err := s.extensions.SaveDefaultDialplan(ctx, phoneContext, data.Extension, data.EndpointID); err != nil && !missingDialplanTable(err) {
 		return err
 	}
 	return s.extensions.SetProvisioningState(ctx, extensionID, "active")

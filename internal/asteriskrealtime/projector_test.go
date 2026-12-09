@@ -326,3 +326,43 @@ func TestProvisionEndpointRefusesUnmanagedEndpointCollision(t *testing.T) {
 		t.Fatalf("collision wrote %d rows before refusing", len(state.args))
 	}
 }
+
+func TestProvisionEndpointCanLeaveAnExistingDialplanUntouched(t *testing.T) {
+	state := &fakeState{dialplanRows: []fakeDialplanRoute{{priority: 1, app: "Playback", appData: "hello-world"}}}
+	p := newTestProjector(t, state)
+	err := p.ProvisionEndpoint(context.Background(), Endpoint{
+		ID: "echopbx_1001", Extension: "1001", Username: "echopbx_1001", Password: "test-secret",
+		Transport: "transport-wss", Context: "echopbx-internal", SkipDialplan: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	joined := strings.Join(state.queries, "\n")
+	if strings.Contains(joined, "FROM extensions") || strings.Contains(joined, "INSERT INTO extensions") {
+		t.Fatal("SkipDialplan still touched the dialplan")
+	}
+	if state.commits != 1 {
+		t.Fatalf("commits=%d", state.commits)
+	}
+}
+
+func TestReplaceDialplanWritesOnlySupportedApplications(t *testing.T) {
+	state := &fakeState{}
+	p := newTestProjector(t, state)
+	err := p.ReplaceDialplan(context.Background(), "echopbx-internal", "1001", []DialplanPriority{{Priority: 1, App: "System", AppData: "echo"}})
+	if err == nil || state.commits != 0 || len(state.queries) != 0 {
+		t.Fatalf("unsafe publish err=%v commits=%d queries=%d", err, state.commits, len(state.queries))
+	}
+	err = p.ReplaceDialplan(context.Background(), "echopbx-internal", "1001", []DialplanPriority{
+		{Priority: 1, App: "Answer"},
+		{Priority: 2, App: "Dial", AppData: "PJSIP/echopbx_1001"},
+		{Priority: 3, App: "Hangup"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	joined := strings.Join(state.queries, "\n")
+	if !strings.Contains(joined, "DELETE FROM extensions") || strings.Count(joined, "INSERT INTO extensions") != 3 || state.commits != 1 {
+		t.Fatalf("publish queries=%s commits=%d", joined, state.commits)
+	}
+}

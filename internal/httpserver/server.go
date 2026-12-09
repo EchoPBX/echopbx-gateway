@@ -48,6 +48,8 @@ type Server struct {
 		ProvisionEndpoint(context.Context, asteriskrealtime.Endpoint) error
 		RemoveEndpoint(context.Context, string) error
 		ListDialplan(context.Context) ([]asteriskrealtime.DialplanRule, error)
+		ReplaceDialplan(context.Context, string, string, []asteriskrealtime.DialplanPriority) error
+		DeleteDialplan(context.Context, string, string) error
 	}
 	sipWebSocketDial func(context.Context, string) (*websocket.Conn, error)
 	secretBox        *secrets.Box
@@ -91,6 +93,8 @@ func (s *Server) SetRealtimeProjector(projector interface {
 	ProvisionEndpoint(context.Context, asteriskrealtime.Endpoint) error
 	RemoveEndpoint(context.Context, string) error
 	ListDialplan(context.Context) ([]asteriskrealtime.DialplanRule, error)
+	ReplaceDialplan(context.Context, string, string, []asteriskrealtime.DialplanPriority) error
+	DeleteDialplan(context.Context, string, string) error
 }) {
 	s.realtimeProjector = projector
 }
@@ -218,6 +222,11 @@ func (s *Server) routes() {
 	s.r.Post("/v1/extensions/{extensionID}/provision", s.auth(s.provisionExtension))
 	s.r.Delete("/v1/extensions/{extensionID}", s.auth(s.deleteExtension))
 	s.r.Get("/v1/dialplan", s.auth(s.listDialplan))
+	s.r.Post("/v1/dialplan/contexts", s.auth(s.createDialplanContext))
+	s.r.Delete("/v1/dialplan/contexts/{context}", s.auth(s.deleteDialplanContext))
+	s.r.Get("/v1/dialplan/{context}/{extension}", s.auth(s.getDialplanRoute))
+	s.r.Put("/v1/dialplan/{context}/{extension}", s.auth(s.saveDialplanRoute))
+	s.r.Delete("/v1/dialplan/{context}/{extension}", s.auth(s.deleteDialplanRoute))
 	s.r.Get("/v1/sip-trunks", s.auth(s.listSIPTrunks))
 	s.r.Post("/v1/sip-trunks", s.auth(s.createSIPTrunk))
 	s.r.Put("/v1/sip-trunks/{trunkID}", s.auth(s.updateSIPTrunk))
