@@ -46,6 +46,7 @@ type Server struct {
 	}
 	realtimeProjector interface {
 		ProvisionEndpoint(context.Context, asteriskrealtime.Endpoint) error
+		RemoveEndpoint(context.Context, string) error
 		ListDialplan(context.Context) ([]asteriskrealtime.DialplanRule, error)
 	}
 	sipWebSocketDial func(context.Context, string) (*websocket.Conn, error)
@@ -88,6 +89,7 @@ func (s *Server) SetExtensionRepository(repo *extensions.Repository) {
 }
 func (s *Server) SetRealtimeProjector(projector interface {
 	ProvisionEndpoint(context.Context, asteriskrealtime.Endpoint) error
+	RemoveEndpoint(context.Context, string) error
 	ListDialplan(context.Context) ([]asteriskrealtime.DialplanRule, error)
 }) {
 	s.realtimeProjector = projector
@@ -159,12 +161,12 @@ func (s *Server) routes() {
 	s.r.Put("/v1/roles/{roleName}", s.auth(s.updateRole))
 	s.r.Delete("/v1/roles/{roleName}", s.auth(s.deleteRole))
 
-	s.r.Get("/v1/calls", s.auth(func(w http.ResponseWriter, r *http.Request) {
-		if !s.requirePermission(w, r, "calls.history.view") {
-			return
-		}
-		_ = json.NewEncoder(w).Encode([]any{})
-	}))
+	s.r.Get("/v1/calls", s.auth(s.listMyCalls))
+	s.r.Get("/v1/me/calls", s.auth(s.listMyCalls))
+	s.r.Post("/v1/me/calls", s.auth(s.recordMyCall))
+	s.r.Get("/v1/me/contacts", s.auth(s.listMyContacts))
+	s.r.Post("/v1/me/contacts", s.auth(s.saveMyContact))
+	s.r.Delete("/v1/me/contacts/{contactID}", s.auth(s.deleteMyContact))
 
 	s.r.Get("/v1/me/extensions", s.auth(func(w http.ResponseWriter, r *http.Request) {
 		if !s.requirePermission(w, r, "calls.register_extension") {
@@ -214,6 +216,7 @@ func (s *Server) routes() {
 	}))
 	s.r.Post("/v1/extensions", s.auth(s.createExtension))
 	s.r.Post("/v1/extensions/{extensionID}/provision", s.auth(s.provisionExtension))
+	s.r.Delete("/v1/extensions/{extensionID}", s.auth(s.deleteExtension))
 	s.r.Get("/v1/dialplan", s.auth(s.listDialplan))
 	s.r.Get("/v1/sip-trunks", s.auth(s.listSIPTrunks))
 	s.r.Post("/v1/sip-trunks", s.auth(s.createSIPTrunk))
@@ -287,6 +290,12 @@ func (s *Server) routes() {
 	s.r.Put("/v1/users/{userID}/extensions/{extensionID}", s.auth(s.assignExtension))
 	s.r.Delete("/v1/users/{userID}/extensions/{extensionID}", s.auth(s.unassignExtension))
 	s.r.Put("/v1/users/{userID}/role", s.auth(s.setUserRole))
+	s.r.Delete("/v1/users/{userID}", s.auth(s.deleteUser))
+	s.r.Get("/v1/users/{userID}/calls", s.auth(s.listUserCalls))
+	s.r.Get("/v1/users/{userID}/contacts", s.auth(s.listUserContacts))
+	s.r.Post("/v1/users/{userID}/contacts", s.auth(s.saveUserContact))
+	s.r.Put("/v1/users/{userID}/contacts/{contactID}", s.auth(s.updateUserContact))
+	s.r.Delete("/v1/users/{userID}/contacts/{contactID}", s.auth(s.deleteUserContact))
 
 	up := websocket.Upgrader{CheckOrigin: func(r *http.Request) bool {
 		origin := r.Header.Get("Origin")
@@ -456,6 +465,48 @@ func (s *Server) setUserRole(w http.ResponseWriter, r *http.Request) {
 	}
 	if !updated {
 		http.Error(w, "user not found or the last owner/admin cannot be demoted", http.StatusConflict)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) deleteUser(w http.ResponseWriter, r *http.Request) {
+	if !s.requireConfigOrigin(w, r, false) || !s.requirePermission(w, r, "users.manage") {
+		return
+	}
+	userID := chi.URLParam(r, "userID")
+	if !uuidPattern.MatchString(userID) {
+		http.Error(w, "invalid user id", http.StatusBadRequest)
+		return
+	}
+	actorID, ok := s.sessionUserID(w, r)
+	if !ok {
+		return
+	}
+	if actorID == userID {
+		http.Error(w, "you cannot delete your own account", http.StatusConflict)
+		return
+	}
+	if s.extensions == nil {
+		http.Error(w, "user service unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	if _, err := s.extensions.GetUser(r.Context(), userID); errors.Is(err, sql.ErrNoRows) {
+		http.NotFound(w, r)
+		return
+	} else if err != nil {
+		s.log.Warn("load user before delete failed", zap.Error(err))
+		http.Error(w, "unable to delete user", http.StatusInternalServerError)
+		return
+	}
+	deleted, err := s.extensions.DeleteUser(r.Context(), userID)
+	if err != nil {
+		s.log.Warn("delete user failed", zap.Error(err))
+		http.Error(w, "unable to delete user", http.StatusInternalServerError)
+		return
+	}
+	if !deleted {
+		http.Error(w, "the last owner or admin cannot be deleted", http.StatusConflict)
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)

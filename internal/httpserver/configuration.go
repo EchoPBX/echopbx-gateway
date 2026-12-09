@@ -124,6 +124,49 @@ func (s *Server) provisionExtension(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
+func (s *Server) deleteExtension(w http.ResponseWriter, r *http.Request) {
+	if s.extensions == nil {
+		http.Error(w, "extension service unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	if !s.requireAdmin(w, r) || !s.requireConfigOrigin(w, r, false) {
+		return
+	}
+	extensionID := chi.URLParam(r, "extensionID")
+	if !uuidPattern.MatchString(extensionID) {
+		http.Error(w, "invalid extension id", http.StatusBadRequest)
+		return
+	}
+	endpointID, err := s.extensions.ExtensionEndpointID(r.Context(), extensionID)
+	if errors.Is(err, sql.ErrNoRows) {
+		http.NotFound(w, r)
+		return
+	}
+	if err != nil {
+		s.log.Warn("load extension before delete failed", zap.Error(err))
+		http.Error(w, "unable to delete extension", http.StatusInternalServerError)
+		return
+	}
+	if s.realtimeProjector != nil {
+		if err := s.realtimeProjector.RemoveEndpoint(r.Context(), endpointID); err != nil {
+			s.log.Warn("remove Asterisk endpoint failed", zap.String("endpoint_id", endpointID), zap.Error(err))
+			http.Error(w, "unable to remove the extension from Asterisk", http.StatusBadGateway)
+			return
+		}
+	}
+	deleted, err := s.extensions.DeleteExtension(r.Context(), extensionID)
+	if err != nil {
+		s.log.Warn("delete extension failed", zap.Error(err))
+		http.Error(w, "unable to delete extension", http.StatusInternalServerError)
+		return
+	}
+	if !deleted {
+		http.NotFound(w, r)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
 func (s *Server) listDialplan(w http.ResponseWriter, r *http.Request) {
 	if !s.requireAdmin(w, r) {
 		return

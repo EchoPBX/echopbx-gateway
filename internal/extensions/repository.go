@@ -330,6 +330,33 @@ func (r *Repository) ProvisioningData(ctx context.Context, extensionID string) (
 	return data, err
 }
 
+func (r *Repository) ExtensionEndpointID(ctx context.Context, extensionID string) (string, error) {
+	var endpointID string
+	err := r.db.QueryRowContext(ctx, `SELECT sip_endpoint_id FROM extensions WHERE id=$1::uuid AND enabled=TRUE`, extensionID).Scan(&endpointID)
+	return endpointID, err
+}
+
+func (r *Repository) DeleteExtension(ctx context.Context, extensionID string) (bool, error) {
+	result, err := r.db.ExecContext(ctx, `DELETE FROM extensions WHERE id=$1::uuid`, extensionID)
+	if err != nil {
+		return false, err
+	}
+	n, err := result.RowsAffected()
+	return n == 1, err
+}
+
+func (r *Repository) DeleteUser(ctx context.Context, userID string) (bool, error) {
+	result, err := r.db.ExecContext(ctx, `
+		DELETE FROM users
+		WHERE id=$1::uuid AND active=TRUE
+		  AND (lower(role) NOT IN ('owner','admin') OR (SELECT count(*) FROM users WHERE active=TRUE AND lower(role) IN ('owner','admin')) > 1)`, userID)
+	if err != nil {
+		return false, err
+	}
+	n, err := result.RowsAffected()
+	return n == 1, err
+}
+
 func (r *Repository) SetProvisioningState(ctx context.Context, extensionID, state string) error {
 	_, err := r.db.ExecContext(ctx, `UPDATE extensions SET provisioning_state=$2,updated_at=now() WHERE id=$1::uuid`, extensionID, state)
 	return err

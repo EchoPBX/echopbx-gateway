@@ -12,7 +12,7 @@ import (
 	"strconv"
 
 	"github.com/EchoPBX/echopbx-gateway/internal/config"
-	_ "github.com/lib/pq"
+	"github.com/lib/pq"
 )
 
 // Endpoint is the small, validated product-level subset needed to create one
@@ -305,6 +305,12 @@ func (p *Projector) RemoveEndpoint(ctx context.Context, endpointID string) error
 	}
 	if !marker.Valid || marker.String != "ECHOPBX_MANAGED=yes" {
 		return errors.New("refusing to remove a PJSIP endpoint not managed by EchoPBX")
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM ps_contacts WHERE endpoint=$1`, endpointID); err != nil {
+		var pqErr *pq.Error
+		if !errors.As(err, &pqErr) || pqErr.Code != "42P01" {
+			return err
+		}
 	}
 	for _, table := range []string{"ps_endpoints", "ps_auths", "ps_aors"} {
 		if _, err := tx.ExecContext(ctx, `DELETE FROM `+table+` WHERE id=$1`, endpointID); err != nil {
