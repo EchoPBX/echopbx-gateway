@@ -18,6 +18,7 @@ import (
 
 	"github.com/EchoPBX/echopbx-gateway/internal/asteriskrealtime"
 	"github.com/EchoPBX/echopbx-gateway/internal/config"
+	"github.com/EchoPBX/echopbx-gateway/internal/dialplan"
 	"github.com/EchoPBX/echopbx-gateway/internal/extensions"
 	"github.com/EchoPBX/echopbx-gateway/internal/jwt"
 	"github.com/EchoPBX/echopbx-gateway/internal/oidc"
@@ -53,6 +54,7 @@ type Server struct {
 		ListDialplan(context.Context) ([]asteriskrealtime.DialplanRule, error)
 		ReplaceDialplan(context.Context, string, string, []asteriskrealtime.DialplanPriority) error
 		DeleteDialplan(context.Context, string, string) error
+		ReplaceGenerated(context.Context, string, string, []dialplan.Application) error
 		SyncContexts(context.Context, []string) error
 		DeleteTenantDialplan(context.Context, int) error
 	}
@@ -108,6 +110,7 @@ func (s *Server) SetRealtimeProjector(projector interface {
 	ListDialplan(context.Context) ([]asteriskrealtime.DialplanRule, error)
 	ReplaceDialplan(context.Context, string, string, []asteriskrealtime.DialplanPriority) error
 	DeleteDialplan(context.Context, string, string) error
+	ReplaceGenerated(context.Context, string, string, []dialplan.Application) error
 	SyncContexts(context.Context, []string) error
 	DeleteTenantDialplan(context.Context, int) error
 }) {

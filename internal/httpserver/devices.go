@@ -66,14 +66,19 @@ func (s *Server) applyDevices(ctx context.Context, tenant extensions.Tenant, ext
 	// Turning tenant contexts off leaves provisioned extensions in Asterisk,
 	// where a switched-off device must still stop working.
 	state, err := s.extensions.ProvisioningState(ctx, tenant.ID, extensionID)
-	if err != nil || state == "pending" {
-		return err
-	}
-	data, err := s.extensions.ProvisioningData(ctx, tenant.ID, extensionID)
 	if err != nil {
 		return err
 	}
-	return s.removeDisabledDevices(ctx, data)
+	if state != "pending" {
+		data, err := s.extensions.ProvisioningData(ctx, tenant.ID, extensionID)
+		if err != nil {
+			return err
+		}
+		if err := s.removeDisabledDevices(ctx, data); err != nil {
+			return err
+		}
+	}
+	return s.syncTrunks(ctx, tenant)
 }
 
 // newSealedPassword generates a SIP password and its stored form.
@@ -102,8 +107,8 @@ func (s *Server) closeSoftphones(ctx context.Context, tenantID, extensionID stri
 	return nil
 }
 
-// updateExtension renames an extension and switches its devices. Repeating the
-// request applies the switches to Asterisk again.
+// updateExtension renames an extension and switches its devices and outside
+// calls. Repeating the request applies the switches to Asterisk again.
 func (s *Server) updateExtension(w http.ResponseWriter, r *http.Request) {
 	if s.extensions == nil {
 		http.Error(w, "extension service unavailable", http.StatusServiceUnavailable)
@@ -121,8 +126,9 @@ func (s *Server) updateExtension(w http.ResponseWriter, r *http.Request) {
 		Name             *string `json:"name"`
 		SoftphoneEnabled *bool   `json:"softphoneEnabled"`
 		ExternalSIP      *bool   `json:"externalSipEnabled"`
+		OutsideCalls     *bool   `json:"outsideCallsEnabled"`
 	}
-	if err := decodeJSON(w, r, &input); err != nil || (input.Name == nil && input.SoftphoneEnabled == nil && input.ExternalSIP == nil) {
+	if err := decodeJSON(w, r, &input); err != nil || (input.Name == nil && input.SoftphoneEnabled == nil && input.ExternalSIP == nil && input.OutsideCalls == nil) {
 		http.Error(w, "invalid extension request", http.StatusBadRequest)
 		return
 	}
@@ -134,7 +140,7 @@ func (s *Server) updateExtension(w http.ResponseWriter, r *http.Request) {
 		}
 		input.Name = &name
 	}
-	change := extensions.ExtensionChange{Name: input.Name, SoftphoneEnabled: input.SoftphoneEnabled, ExternalSIP: input.ExternalSIP}
+	change := extensions.ExtensionChange{Name: input.Name, SoftphoneEnabled: input.SoftphoneEnabled, ExternalSIP: input.ExternalSIP, OutsideCalls: input.OutsideCalls}
 	if input.ExternalSIP != nil && *input.ExternalSIP {
 		// Nobody is told this one; "new SIP password" replaces it.
 		_, ciphertext, err := s.newSealedPassword()
@@ -157,6 +163,12 @@ func (s *Server) updateExtension(w http.ResponseWriter, r *http.Request) {
 		s.log.Warn("update extension failed", zap.Error(err))
 		http.Error(w, "unable to update extension", http.StatusInternalServerError)
 		return
+	}
+	// Applied on its own, so that a failing device change cannot keep a removed
+	// permission in Asterisk.
+	var outsideErr error
+	if input.OutsideCalls != nil {
+		outsideErr = s.syncTrunks(r.Context(), tenant)
 	}
 	if input.SoftphoneEnabled != nil || input.ExternalSIP != nil {
 		if err := s.applyDevices(r.Context(), tenant, extensionID); err != nil {
@@ -188,6 +200,11 @@ func (s *Server) updateExtension(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "the softphone is off but its connections could not be closed; try again", http.StatusInternalServerError)
 			return
 		}
+	}
+	if outsideErr != nil {
+		s.log.Warn("apply outside calls failed", zap.String("extension_id", extensionID), zap.Error(outsideErr))
+		http.Error(w, "the change was saved but Asterisk could not be updated; try again", http.StatusBadGateway)
+		return
 	}
 	writeJSON(w, extension)
 }

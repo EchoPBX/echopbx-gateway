@@ -13,6 +13,7 @@ import (
 
 	"github.com/EchoPBX/echopbx-gateway/internal/asteriskrealtime"
 	"github.com/EchoPBX/echopbx-gateway/internal/config"
+	"github.com/EchoPBX/echopbx-gateway/internal/dialplan"
 	"github.com/EchoPBX/echopbx-gateway/internal/events"
 	"github.com/EchoPBX/echopbx-gateway/internal/extensions"
 	"github.com/EchoPBX/echopbx-gateway/internal/testdb"
@@ -52,6 +53,11 @@ func (f *fakeProjector) ReplaceDialplan(_ context.Context, c, e string, _ []aste
 }
 func (f *fakeProjector) DeleteDialplan(_ context.Context, c, e string) error {
 	f.writes = append(f.writes, "delete "+c+" "+e)
+	return nil
+}
+
+func (f *fakeProjector) ReplaceGenerated(_ context.Context, c, e string, _ []dialplan.Application) error {
+	f.writes = append(f.writes, "generate "+c+" "+e)
 	return nil
 }
 

@@ -213,6 +213,17 @@ func (s *Server) deleteExtension(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "unable to delete extension", http.StatusInternalServerError)
 		return
 	}
+	// Outside calls end before anything else: a later extension with this number
+	// gets the same endpoint id, so it must never find this one still listed.
+	off := false
+	if _, err := s.extensions.UpdateExtension(r.Context(), tenant.ID, extensionID, extensions.ExtensionChange{OutsideCalls: &off}); err != nil {
+		s.log.Warn("switch off outside calls before delete failed", zap.Error(err))
+		http.Error(w, "unable to delete extension", http.StatusInternalServerError)
+		return
+	}
+	if !s.syncTrunksForDelete(w, r, tenant) {
+		return
+	}
 	// Turning tenant contexts off leaves provisioned extensions in Asterisk, where
 	// their credentials would keep working after deletion.
 	published := s.inAsterisk(tenant) || state != "pending"
@@ -230,6 +241,10 @@ func (s *Server) deleteExtension(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "unable to remove the extension route", http.StatusInternalServerError)
 		return
 	}
+	// Lines that rang this extension follow its route, now retired.
+	if !s.syncTrunksForDelete(w, r, tenant) {
+		return
+	}
 	deleted, err := s.extensions.DeleteExtension(r.Context(), tenant.ID, extensionID)
 	if err != nil {
 		s.log.Warn("delete extension failed", zap.Error(err))
@@ -241,6 +256,16 @@ func (s *Server) deleteExtension(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
+}
+
+// syncTrunksForDelete updates the lines and reports whether deletion may go on.
+func (s *Server) syncTrunksForDelete(w http.ResponseWriter, r *http.Request, tenant extensions.Tenant) bool {
+	if err := s.syncTrunks(r.Context(), tenant); err != nil {
+		s.log.Warn("update lines before delete failed", zap.Error(err))
+		http.Error(w, "Asterisk could not be updated, so the extension was not deleted; try again", http.StatusBadGateway)
+		return false
+	}
+	return true
 }
 
 // markProvisioningError records a failure even when the client has gone, so an
@@ -320,6 +345,9 @@ func (s *Server) projectExtension(ctx context.Context, tenant extensions.Tenant,
 		if err := s.syncContexts(ctx); err != nil {
 			return err
 		}
+	}
+	if err := s.syncTrunks(ctx, tenant); err != nil {
+		return err
 	}
 	return s.extensions.SetProvisioningState(ctx, tenant.ID, extensionID, "active")
 }

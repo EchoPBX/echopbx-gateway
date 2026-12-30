@@ -237,6 +237,20 @@ func (s *Server) saveDialplanRoute(w http.ResponseWriter, r *http.Request) {
 	}
 	s.asteriskMu.Lock()
 	defer s.asteriskMu.Unlock()
+	line, rung, err := s.lineRinging(r.Context(), tenant, contextName, extension)
+	if err != nil {
+		s.writeDialplanError(w, err)
+		return
+	}
+	if rung {
+		if _, err := s.lineDestination(r.Context(), tenant, line.Username, route); errors.Is(err, dialplan.ErrLineGoto) || errors.Is(err, dialplan.ErrInvalid) {
+			http.Error(w, strings.TrimPrefix(err.Error(), dialplan.ErrInvalid.Error()+": "), http.StatusConflict)
+			return
+		} else if err != nil {
+			s.writeDialplanError(w, err)
+			return
+		}
+	}
 	previous, err := s.extensions.GetDialplanRoute(r.Context(), tenant.ID, contextName, extension)
 	missing := errors.Is(err, sql.ErrNoRows)
 	if err != nil && !missing {
@@ -283,6 +297,12 @@ func (s *Server) saveDialplanRoute(w http.ResponseWriter, r *http.Request) {
 				s.log.Warn("update Asterisk contexts failed", zap.String("after", "save route"), zap.Error(err))
 				published = false
 			}
+		}
+	}
+	if contextName == s.linePhoneContext(tenant) {
+		if err := s.syncTrunks(r.Context(), tenant); err != nil {
+			s.log.Warn("update lines after saving a route failed", zap.Error(err))
+			published = false
 		}
 	}
 	w.Header().Set("Content-Type", "application/json")
@@ -332,6 +352,13 @@ func (s *Server) deleteDialplanRoute(w http.ResponseWriter, r *http.Request) {
 	if !deleted {
 		http.NotFound(w, r)
 		return
+	}
+	if contextName == s.linePhoneContext(tenant) {
+		if err := s.syncTrunks(r.Context(), tenant); err != nil {
+			s.log.Warn("update lines after deleting a route failed", zap.Error(err))
+			http.Error(w, "the route was removed but the lines could not be updated; retry the line", http.StatusBadGateway)
+			return
+		}
 	}
 	w.WriteHeader(http.StatusNoContent)
 }
