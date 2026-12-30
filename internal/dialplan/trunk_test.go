@@ -27,7 +27,7 @@ func TestInboundContextNames(t *testing.T) {
 }
 
 func TestReservedExtensionPatterns(t *testing.T) {
-	for _, ext := range []string{"_0X.", "_0.", "_X.", "_."} {
+	for _, ext := range []string{"_0X.", "_0.", "_X.", "_.", "_*X."} {
 		if !ReservedExtension(ext) {
 			t.Fatalf("%s should be reserved", ext)
 		}

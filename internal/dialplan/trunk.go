@@ -41,10 +41,10 @@ func InboundContext(tenantNumber int) string {
 func IsInboundContext(name string) bool { return inboundContextPattern.MatchString(name) }
 
 // ReservedExtension reports whether an extension is a pattern that EchoPBX
-// generates for lines and outside calls. Tenants may not create, change or
-// remove those in their phone context.
+// generates for lines, outside calls and calls between tenants. Tenants may not
+// create, change or remove those in their phone context.
 func ReservedExtension(extension string) bool {
-	return strings.HasPrefix(extension, "_0") || strings.HasPrefix(extension, "_X") || strings.HasPrefix(extension, "_.")
+	return strings.HasPrefix(extension, "_0") || strings.HasPrefix(extension, "_X") || strings.HasPrefix(extension, "_.") || strings.HasPrefix(extension, "_*")
 }
 
 // InboundApps builds the rows one line's incoming calls run: it marks the line

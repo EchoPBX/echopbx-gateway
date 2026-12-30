@@ -364,7 +364,7 @@ func (s *Server) deleteDialplanRoute(w http.ResponseWriter, r *http.Request) {
 }
 
 // outsidePatternMessage explains a refused change to a generated pattern.
-const outsidePatternMessage = "this pattern is reserved for outside calls, which EchoPBX generates for the tenant's lines"
+const outsidePatternMessage = "this pattern is reserved: EchoPBX generates outside calls and calls between tenants"
 
 // outsidePatternReserved reports whether a route is one of the patterns that
 // EchoPBX generates in the tenant's phone context.
@@ -491,6 +491,10 @@ func (s *Server) asteriskGroups(ctx context.Context) ([]asteriskGroup, string, e
 		}
 		// The outside-call patterns are generated for the lines, not routes of the tenant.
 		if rule.Context == s.cfg.AsteriskRealtime.PJSIPContext && dialplan.ReservedExtension(rule.Extension) {
+			continue
+		}
+		// Calls between tenants are generated too, in every phone context.
+		if dialplan.IsLinkExtension(rule.Extension) {
 			continue
 		}
 		key := rule.Context + "\x00" + rule.Extension

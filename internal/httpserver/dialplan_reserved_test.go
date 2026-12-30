@@ -19,13 +19,15 @@ func TestOutboundPatternIsReserved(t *testing.T) {
 	w := newContextWorld(t)
 	for _, ext := range []string{"_0X.", "_X.", "_."} {
 		body := w.want(409, w.alice, "PUT", "/v1/dialplan/echopbx-internal/"+ext, w.a, `{"steps":[{"kind":"hangup"}]}`)
-		if !strings.Contains(body, "reserved for outside calls") {
+		if !strings.Contains(body, "reserved: EchoPBX generates outside calls and calls between tenants") {
 			t.Fatalf("PUT %s: %s", ext, body)
 		}
 		w.want(409, w.alice, "DELETE", "/v1/dialplan/echopbx-internal/"+ext, w.a, "")
 	}
 	w.want(409, w.bob, "PUT", "/v1/dialplan/echopbx-t002-internal/_0X.", w.b, `{"steps":[{"kind":"hangup"}]}`)
 	w.want(409, w.bob, "DELETE", "/v1/dialplan/echopbx-t002-internal/_0X.", w.b, "")
+	w.want(409, w.alice, "PUT", "/v1/dialplan/echopbx-internal/_*X.", w.a, `{"steps":[{"kind":"hangup"}]}`)
+	w.want(409, w.alice, "DELETE", "/v1/dialplan/echopbx-internal/_*X.", w.a, "")
 	w.want(200, w.alice, "PUT", "/v1/dialplan/echopbx-internal/_9X.", w.a, `{"steps":[{"kind":"hangup"}]}`)
 	w.want(200, w.alice, "PUT", "/v1/dialplan/echopbx-internal/0112", w.a, `{"steps":[{"kind":"hangup"}]}`)
 }
@@ -43,4 +45,17 @@ func TestGeneratedRowsAreNotListed(t *testing.T) {
 		t.Fatalf("tenant 1 graph: %s", body)
 	}
 	w.want(409, w.alice, "GET", "/v1/dialplan/echopbx-internal/_0X.", w.a, "")
+}
+
+func TestLinkRowsAreNotListed(t *testing.T) {
+	w := newContextWorld(t)
+	if _, err := w.rt.Migrator.Exec(`INSERT INTO extensions(context,exten,priority,app,appdata) VALUES
+		('echopbx-internal','*2*101',1,'Hangup',''),
+		('echopbx-internal','_9X.',1,'Hangup','')`); err != nil {
+		t.Fatal(err)
+	}
+	body := w.want(200, w.alice, "GET", "/v1/dialplan", w.a, "")
+	if strings.Contains(body, "*2*101") || !strings.Contains(body, "_9X.") {
+		t.Fatalf("tenant 1 graph: %s", body)
+	}
 }
