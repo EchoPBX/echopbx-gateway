@@ -13,9 +13,9 @@ import (
 
 const maxResyncDelay = 5 * time.Minute
 
-// ResyncLines rewrites every tenant's line dialplans, because a crash between
-// saving a change and writing Asterisk leaves stale rows, among them a removed
-// outside-call permission. It tries again, waiting longer each time, until it
+// ResyncLines rewrites every tenant's line and link dialplans, because a crash
+// between saving a change and writing Asterisk leaves stale rows, among them a
+// removed outside-call permission or a revoked link. It tries again, waiting longer each time, until it
 // succeeds or ctx ends, so run it aside at startup.
 func (s *Server) ResyncLines(ctx context.Context, retry time.Duration) {
 	if s.extensions == nil || s.realtimeProjector == nil {
@@ -57,11 +57,13 @@ func (s *Server) resyncLinesOnce(ctx context.Context) error {
 func (s *Server) resyncTenantLines(ctx context.Context, tenant extensions.Tenant) error {
 	s.asteriskMu.Lock()
 	defer s.asteriskMu.Unlock()
+	// Each is attempted even when the other fails: both can take access away.
+	linkErr := s.resyncTenantLinks(ctx, tenant)
 	written, err := s.writeTrunks(ctx, tenant, "")
 	if err != nil {
-		return err
+		return errors.Join(linkErr, err)
 	}
-	return s.restoreLines(ctx, tenant, written)
+	return errors.Join(linkErr, s.restoreLines(ctx, tenant, written))
 }
 
 // restoreLines marks active again those lines in error whose dialplan has just

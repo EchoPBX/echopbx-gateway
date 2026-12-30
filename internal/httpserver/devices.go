@@ -78,7 +78,7 @@ func (s *Server) applyDevices(ctx context.Context, tenant extensions.Tenant, ext
 			return err
 		}
 	}
-	return s.syncTrunks(ctx, tenant)
+	return errors.Join(s.syncTrunks(ctx, tenant), s.syncPeers(ctx, tenant))
 }
 
 // newSealedPassword generates a SIP password and its stored form.

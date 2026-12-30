@@ -223,6 +223,16 @@ func (s *Server) deleteExtension(w http.ResponseWriter, r *http.Request) {
 	if !s.syncTrunksForDelete(w, r, tenant) {
 		return
 	}
+	// Linked tenants stop naming it for the same reason, before it can be removed.
+	err = s.extensions.RemoveFromLinks(r.Context(), tenant.ID, extensionID)
+	if err == nil {
+		err = s.syncPeers(r.Context(), tenant)
+	}
+	if err != nil {
+		s.log.Warn("update links before delete failed", zap.Error(err))
+		http.Error(w, "Asterisk could not be updated, so the extension was not deleted; try again", http.StatusBadGateway)
+		return
+	}
 	// Turning tenant contexts off leaves provisioned extensions in Asterisk, where
 	// their credentials would keep working after deletion.
 	published := s.inAsterisk(tenant) || state != "pending"
@@ -345,7 +355,8 @@ func (s *Server) projectExtension(ctx context.Context, tenant extensions.Tenant,
 			return err
 		}
 	}
-	if err := s.syncTrunks(ctx, tenant); err != nil {
+	// A device switch changes both what lines ring and what linked tenants dial.
+	if err := errors.Join(s.syncTrunks(ctx, tenant), s.syncPeers(ctx, tenant)); err != nil {
 		return err
 	}
 	return s.extensions.SetProvisioningState(ctx, tenant.ID, extensionID, "active")

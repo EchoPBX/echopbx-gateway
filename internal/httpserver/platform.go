@@ -93,9 +93,26 @@ func (s *Server) renameTenant(w http.ResponseWriter, r *http.Request) {
 func (s *Server) deleteTenant(w http.ResponseWriter, r *http.Request) {
 	s.asteriskMu.Lock()
 	defer s.asteriskMu.Unlock()
+	id := chi.URLParam(r, "tenantID")
+	// Read before the deletion, which removes the links with the tenant.
+	var peers []extensions.Tenant
+	if uuidPattern.MatchString(id) {
+		var err error
+		if peers, err = s.extensions.LinkPeers(r.Context(), id); err != nil {
+			s.writePlatformError(w, r, err)
+			return
+		}
+	}
 	var cleanupFailed bool
-	err := s.extensions.DeleteTenant(r.Context(), chi.URLParam(r, "tenantID"), func(number int) error {
+	err := s.extensions.DeleteTenant(r.Context(), id, func(number int) error {
 		err := s.clearTenantRoutes(r.Context(), number)
+		// Numbers are reused, so no other tenant may go on dialling this one.
+		// Nothing here writes tenant_links: this transaction holds those rows.
+		for _, peer := range peers {
+			if err == nil {
+				err = s.writeLinks(r.Context(), peer, id)
+			}
+		}
 		cleanupFailed = err != nil
 		return err
 	})
