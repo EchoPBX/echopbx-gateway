@@ -64,8 +64,8 @@ func (s *Server) createExtension(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "unable to secure extension credential", http.StatusInternalServerError)
 		return
 	}
-	authUsername := "echopbx_" + input.Number
-	extension, err := s.extensions.CreateExtension(r.Context(), input.Number, input.Name, authUsername, ciphertext)
+	tenant := requestTenant(r).Tenant
+	extension, err := s.extensions.CreateExtension(r.Context(), tenant.ID, input.Number, input.Name, ciphertext)
 	if err != nil {
 		var pqErr *pq.Error
 		if errors.As(err, &pqErr) && pqErr.Code == "23505" {
@@ -76,10 +76,10 @@ func (s *Server) createExtension(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "unable to create extension", http.StatusInternalServerError)
 		return
 	}
-	if s.realtimeProjector != nil {
-		if err := s.projectExtension(r.Context(), extension.ID); err != nil {
+	if s.realtimeProjector != nil && inAsterisk(tenant) {
+		if err := s.projectExtension(r.Context(), tenant, extension.ID); err != nil {
 			s.log.Warn("extension Realtime provisioning failed", zap.String("extension_id", extension.ID), zap.Error(err))
-			_ = s.extensions.SetProvisioningState(r.Context(), extension.ID, "error")
+			_ = s.extensions.SetProvisioningState(r.Context(), tenant.ID, extension.ID, "error")
 			extension.ProvisioningState = "error"
 		} else {
 			extension.ProvisioningState = "active"
@@ -115,7 +115,7 @@ func (s *Server) renameExtension(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "name must be 1–100 characters", http.StatusBadRequest)
 		return
 	}
-	extension, err := s.extensions.RenameExtension(r.Context(), extensionID, input.Name)
+	extension, err := s.extensions.RenameExtension(r.Context(), requestTenant(r).Tenant.ID, extensionID, input.Name)
 	if errors.Is(err, sql.ErrNoRows) {
 		http.NotFound(w, r)
 		return
@@ -142,6 +142,19 @@ func (s *Server) provisionExtension(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid extension id", http.StatusBadRequest)
 		return
 	}
+	tenant := requestTenant(r).Tenant
+	if _, _, err := s.extensions.ExtensionIdentity(r.Context(), tenant.ID, extensionID); errors.Is(err, sql.ErrNoRows) {
+		http.NotFound(w, r)
+		return
+	} else if err != nil {
+		s.log.Warn("load extension before provisioning failed", zap.Error(err))
+		http.Error(w, "unable to provision extension", http.StatusInternalServerError)
+		return
+	}
+	if !inAsterisk(tenant) {
+		http.Error(w, "this tenant's extensions cannot be provisioned in Asterisk yet", http.StatusConflict)
+		return
+	}
 	if s.realtimeProjector == nil {
 		http.Error(w, "Asterisk Realtime database is not configured", http.StatusServiceUnavailable)
 		return
@@ -150,13 +163,13 @@ func (s *Server) provisionExtension(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "extension credential encryption key is not configured", http.StatusServiceUnavailable)
 		return
 	}
-	if err := s.projectExtension(r.Context(), extensionID); err != nil {
+	if err := s.projectExtension(r.Context(), tenant, extensionID); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			http.NotFound(w, r)
 			return
 		}
 		s.log.Warn("extension Realtime provisioning failed", zap.String("extension_id", extensionID), zap.Error(err))
-		_ = s.extensions.SetProvisioningState(r.Context(), extensionID, "error")
+		_ = s.extensions.SetProvisioningState(r.Context(), tenant.ID, extensionID, "error")
 		http.Error(w, "unable to provision extension in Asterisk Realtime", http.StatusBadGateway)
 		return
 	}
@@ -176,7 +189,8 @@ func (s *Server) deleteExtension(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid extension id", http.StatusBadRequest)
 		return
 	}
-	number, endpointID, err := s.extensions.ExtensionIdentity(r.Context(), extensionID)
+	tenant := requestTenant(r).Tenant
+	number, endpointID, err := s.extensions.ExtensionIdentity(r.Context(), tenant.ID, extensionID)
 	if errors.Is(err, sql.ErrNoRows) {
 		http.NotFound(w, r)
 		return
@@ -186,19 +200,19 @@ func (s *Server) deleteExtension(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "unable to delete extension", http.StatusInternalServerError)
 		return
 	}
-	if s.realtimeProjector != nil {
+	if s.realtimeProjector != nil && inAsterisk(tenant) {
 		if err := s.realtimeProjector.RemoveEndpoint(r.Context(), endpointID); err != nil {
 			s.log.Warn("remove Asterisk endpoint failed", zap.String("endpoint_id", endpointID), zap.Error(err))
 			http.Error(w, "unable to remove the extension from Asterisk", http.StatusInternalServerError)
 			return
 		}
 	}
-	if err := s.retireExtensionRoute(r.Context(), number, endpointID); err != nil && !missingDialplanTable(err) {
+	if err := s.retireExtensionRoute(r.Context(), tenant, number, endpointID); err != nil && !missingDialplanTable(err) {
 		s.log.Warn("remove extension dialplan failed", zap.String("extension", number), zap.Error(err))
 		http.Error(w, "unable to remove the extension route", http.StatusInternalServerError)
 		return
 	}
-	deleted, err := s.extensions.DeleteExtension(r.Context(), extensionID)
+	deleted, err := s.extensions.DeleteExtension(r.Context(), tenant.ID, extensionID)
 	if err != nil {
 		s.log.Warn("delete extension failed", zap.Error(err))
 		http.Error(w, "unable to delete extension", http.StatusInternalServerError)
@@ -211,11 +225,18 @@ func (s *Server) deleteExtension(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
-func (s *Server) projectExtension(ctx context.Context, extensionID string) error {
+// inAsterisk reports whether a tenant's objects are written to Asterisk
+// Realtime. Until contexts are per tenant, only tenant 1 is safe there.
+func inAsterisk(tenant extensions.Tenant) bool { return tenant.Number == 1 }
+
+func (s *Server) projectExtension(ctx context.Context, tenant extensions.Tenant, extensionID string) error {
 	if s.realtimeProjector == nil || s.secretBox == nil {
 		return errors.New("extension provisioning is not configured")
 	}
-	data, err := s.extensions.ProvisioningData(ctx, extensionID)
+	if !inAsterisk(tenant) {
+		return errors.New("this tenant is not provisioned in Asterisk")
+	}
+	data, err := s.extensions.ProvisioningData(ctx, tenant.ID, extensionID)
 	if err != nil {
 		return err
 	}
@@ -229,7 +250,7 @@ func (s *Server) projectExtension(ctx context.Context, extensionID string) error
 		}
 	}()
 	phoneContext := s.cfg.AsteriskRealtime.PJSIPContext
-	existing, err := s.extensions.GetDialplanRoute(ctx, phoneContext, data.Extension)
+	existing, err := s.extensions.GetDialplanRoute(ctx, tenant.ID, phoneContext, data.Extension)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) && !missingDialplanTable(err) {
 		return err
 	}
@@ -244,10 +265,10 @@ func (s *Server) projectExtension(ctx context.Context, extensionID string) error
 		if err := s.publishDialplan(ctx, existing); err != nil {
 			return err
 		}
-	} else if err := s.extensions.SaveDefaultDialplan(ctx, phoneContext, data.Extension, data.EndpointID); err != nil && !missingDialplanTable(err) {
+	} else if err := s.extensions.SaveDefaultDialplan(ctx, tenant.ID, phoneContext, data.Extension, data.EndpointID); err != nil && !missingDialplanTable(err) {
 		return err
 	}
-	return s.extensions.SetProvisioningState(ctx, extensionID, "active")
+	return s.extensions.SetProvisioningState(ctx, tenant.ID, extensionID, "active")
 }
 
 type sipTrunkInput struct {
@@ -268,7 +289,7 @@ func (s *Server) listSIPTrunks(w http.ResponseWriter, r *http.Request) {
 	if !s.requireAdmin(w, r) {
 		return
 	}
-	items, err := s.extensions.ListSIPTrunks(r.Context())
+	items, err := s.extensions.ListSIPTrunks(r.Context(), requestTenant(r).Tenant.ID)
 	if err != nil {
 		s.log.Warn("list SIP trunks failed", zap.Error(err))
 		http.Error(w, "unable to load SIP trunks", http.StatusInternalServerError)
@@ -310,7 +331,7 @@ func (s *Server) createSIPTrunk(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	created, err := s.extensions.CreateSIPTrunk(r.Context(), trunk, secretCiphertext)
+	created, err := s.extensions.CreateSIPTrunk(r.Context(), requestTenant(r).Tenant.ID, trunk, secretCiphertext)
 	if err != nil {
 		var pqErr *pq.Error
 		if errors.As(err, &pqErr) && pqErr.Code == "23505" {
@@ -369,7 +390,7 @@ func (s *Server) updateSIPTrunk(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	updated, err := s.extensions.UpdateSIPTrunk(r.Context(), trunk, secretCiphertext, replaceSecret)
+	updated, err := s.extensions.UpdateSIPTrunk(r.Context(), requestTenant(r).Tenant.ID, trunk, secretCiphertext, replaceSecret)
 	if err != nil {
 		s.log.Warn("update SIP trunk failed", zap.Error(err))
 		http.Error(w, "unable to update SIP trunk", http.StatusInternalServerError)
@@ -395,7 +416,7 @@ func (s *Server) deleteSIPTrunk(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid SIP trunk id", http.StatusBadRequest)
 		return
 	}
-	deleted, err := s.extensions.DeleteSIPTrunk(r.Context(), trunkID)
+	deleted, err := s.extensions.DeleteSIPTrunk(r.Context(), requestTenant(r).Tenant.ID, trunkID)
 	if err != nil {
 		s.log.Warn("delete SIP trunk failed", zap.Error(err))
 		http.Error(w, "unable to delete SIP trunk", http.StatusInternalServerError)

@@ -16,7 +16,7 @@ import (
 
 func TestOwnCallRecordRejectsInvalidInputBeforeStorage(t *testing.T) {
 	s := New(&config.Config{}, zap.NewNop(), events.NewBus())
-	owner := map[string]any{"sub": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", "role": "owner"}
+	owner := "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
 	started := time.Now().Add(-time.Minute).UTC().Format(time.RFC3339)
 	ended := time.Now().UTC().Format(time.RFC3339)
 	tooEarly := time.Now().Add(-2 * time.Minute).UTC().Format(time.RFC3339)
@@ -35,7 +35,7 @@ func TestOwnCallRecordRejectsInvalidInputBeforeStorage(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			req := httptest.NewRequest(http.MethodPost, "/v1/me/calls", strings.NewReader(tc.body))
-			req = req.WithContext(context.WithValue(req.Context(), claimsContextKey{}, owner))
+			req = req.WithContext(actingAs(req.Context(), owner, "owner"))
 			resp := httptest.NewRecorder()
 			s.recordMyCall(resp, req)
 			if resp.Code != tc.want {
@@ -48,7 +48,7 @@ func TestOwnCallRecordRejectsInvalidInputBeforeStorage(t *testing.T) {
 func TestAddressBookRequiresANameAndNumber(t *testing.T) {
 	s := New(&config.Config{}, zap.NewNop(), events.NewBus())
 	req := httptest.NewRequest(http.MethodPost, "/v1/me/contacts", strings.NewReader(`{"name":" ","number":"1"}`))
-	req = req.WithContext(context.WithValue(req.Context(), claimsContextKey{}, map[string]any{"sub": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", "role": "agent"}))
+	req = req.WithContext(actingAs(req.Context(), "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", "agent"))
 	resp := httptest.NewRecorder()
 	s.saveMyContact(resp, req)
 	if resp.Code != http.StatusBadRequest {
@@ -59,7 +59,7 @@ func TestAddressBookRequiresANameAndNumber(t *testing.T) {
 func TestCallListRejectsABadDateBeforeStorage(t *testing.T) {
 	s := New(&config.Config{}, zap.NewNop(), events.NewBus())
 	req := httptest.NewRequest(http.MethodGet, "/v1/me/calls?from=yesterday", nil)
-	req = req.WithContext(context.WithValue(req.Context(), claimsContextKey{}, map[string]any{"sub": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", "role": "owner"}))
+	req = req.WithContext(actingAs(req.Context(), "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", "owner"))
 	resp := httptest.NewRecorder()
 	s.listMyCalls(resp, req)
 	if resp.Code != http.StatusBadRequest {
@@ -91,7 +91,7 @@ func userDeskRequest(method, target, userID, role string) *http.Request {
 	route := chi.NewRouteContext()
 	route.URLParams.Add("userID", userID)
 	ctx := context.WithValue(req.Context(), chi.RouteCtxKey, route)
-	ctx = context.WithValue(ctx, claimsContextKey{}, map[string]any{"sub": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", "role": role})
+	ctx = actingAs(ctx, "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", role)
 	return req.WithContext(ctx)
 }
 
@@ -126,7 +126,7 @@ func TestDeleteUserRefusesTheSignedInAccount(t *testing.T) {
 func TestOwnCallsRequireAUserID(t *testing.T) {
 	s := New(&config.Config{}, zap.NewNop(), events.NewBus())
 	req := httptest.NewRequest(http.MethodGet, "/v1/me/calls", nil)
-	req = req.WithContext(context.WithValue(req.Context(), claimsContextKey{}, map[string]any{"role": "owner"}))
+	req = req.WithContext(actingAs(req.Context(), "", "owner"))
 	resp := httptest.NewRecorder()
 	s.listMyCalls(resp, req)
 	if resp.Code != http.StatusUnauthorized {

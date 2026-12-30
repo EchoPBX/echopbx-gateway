@@ -497,3 +497,49 @@ func TestLastPlatformAdminKept(t *testing.T) {
 		}
 	}
 }
+
+func TestBootstrapOwnerIsPlatformAdminAndOwnsTenantOne(t *testing.T) {
+	d := newTestDB(t).migrate()
+	user, err := d.repo.BootstrapOwner(context.Background(), "root@example.test", "Root", "a-long-test-password")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := d.value(`SELECT platform_admin::text FROM users WHERE id=$1`, user.ID); got != "true" {
+		t.Errorf("platform_admin = %s", got)
+	}
+	memberships, err := d.repo.Memberships(context.Background(), user.ID)
+	if err != nil || len(memberships) != 1 || memberships[0].TenantNumber != 1 || memberships[0].Role != "owner" {
+		t.Fatalf("memberships = %+v %v", memberships, err)
+	}
+}
+
+func TestNewOIDCAccountHasNoMembership(t *testing.T) {
+	d := newTestDB(t).migrate()
+	user, err := d.repo.LinkOIDCIdentity(context.Background(), "subject-1", "new@example.test", "New", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	memberships, err := d.repo.Memberships(context.Background(), user.ID)
+	if err != nil || len(memberships) != 0 {
+		t.Fatalf("memberships = %+v %v", memberships, err)
+	}
+}
+
+func TestDeletingARoleDropsInvitesThatOnlyGrantIt(t *testing.T) {
+	d := newTestDB(t).migrate()
+	ctx := context.Background()
+	tenant := d.defaultTenantID()
+	if err := d.repo.CreateRole(ctx, tenant, "reception", "", nil); err != nil {
+		t.Fatal(err)
+	}
+	inviter := d.user("root@example.test", "agent")
+	if _, _, err := d.repo.CreateInvite(ctx, "new@example.test", inviter, []InviteGrant{{TenantID: tenant, Role: "reception"}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.repo.DeleteRole(ctx, tenant, "reception"); err != nil {
+		t.Fatal(err)
+	}
+	if got := d.value(`SELECT count(*) FROM invites`); got != "0" {
+		t.Fatalf("invites left = %s", got)
+	}
+}
