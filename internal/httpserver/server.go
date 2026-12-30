@@ -49,6 +49,7 @@ type Server struct {
 		ProvisionEndpoint(context.Context, asteriskrealtime.Endpoint) error
 		RemoveEndpoint(context.Context, string) error
 		RemoveDevice(context.Context, string) error
+		RevokeEndpoint(context.Context, string, string) error
 		ListDialplan(context.Context) ([]asteriskrealtime.DialplanRule, error)
 		ReplaceDialplan(context.Context, string, string, []asteriskrealtime.DialplanPriority) error
 		DeleteDialplan(context.Context, string, string) error
@@ -59,6 +60,7 @@ type Server struct {
 	// asteriskMu serialises configuration changes that reach Asterisk, so a
 	// context sync or tenant deletion never interleaves with a publish.
 	asteriskMu       sync.Mutex
+	sipSockets       sipSockets
 	sipWebSocketDial func(context.Context, string) (*websocket.Conn, error)
 	secretBox        *secrets.Box
 	loginMu          sync.Mutex
@@ -96,11 +98,13 @@ func (s *Server) SetExtensionRepository(repo *extensions.Repository) {
 	s.extensions = repo
 	s.assignedExtensions = repo
 	s.softphoneCredentials = repo
+	repo.OnRevoke(s.revokeCredentials)
 }
 func (s *Server) SetRealtimeProjector(projector interface {
 	ProvisionEndpoint(context.Context, asteriskrealtime.Endpoint) error
 	RemoveEndpoint(context.Context, string) error
 	RemoveDevice(context.Context, string) error
+	RevokeEndpoint(context.Context, string, string) error
 	ListDialplan(context.Context) ([]asteriskrealtime.DialplanRule, error)
 	ReplaceDialplan(context.Context, string, string, []asteriskrealtime.DialplanPriority) error
 	DeleteDialplan(context.Context, string, string) error
@@ -171,7 +175,9 @@ func (s *Server) routes() {
 
 	s.r.Get("/v1/me/extensions", s.tenantRoute(s.listMyExtensions))
 	s.r.Get("/v1/me/extensions/{extensionID}/softphone", s.tenantRoute(s.softphoneConfig))
-	s.r.Get("/v1/softphone/ws", s.tenantRoute(s.sipWebSocketProxy))
+	// Tracked before anything is authorised, so that a revocation committing
+	// meanwhile still finds the socket.
+	s.r.Get("/v1/softphone/ws", s.auth(s.trackSIPSocket(s.requireTenant(s.sipWebSocketProxy))))
 	s.r.Get("/v1/extensions", s.tenantRoute(s.listExtensions))
 	s.r.Post("/v1/extensions", s.tenantRoute(s.createExtension))
 	s.r.Put("/v1/extensions/{extensionID}", s.tenantRoute(s.renameExtension))
@@ -354,7 +360,9 @@ func (s *Server) setUserRole(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	tc := requestTenant(r)
-	if err := s.extensions.SetUserRole(r.Context(), tc.Tenant.ID, userID, input.Role, tc.Role); err != nil {
+	if err := s.withRevocation(r.Context(), func(ctx context.Context) error {
+		return s.extensions.SetUserRole(ctx, tc.Tenant.ID, userID, input.Role, tc.Role)
+	}); err != nil {
 		s.writeMemberError(w, r, err)
 		return
 	}
@@ -384,15 +392,20 @@ func (s *Server) deleteUser(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	tc := requestTenant(r)
-	if err := s.extensions.RemoveMember(r.Context(), tc.Tenant.ID, userID, tc.Role); err != nil {
+	if err := s.withRevocation(r.Context(), func(ctx context.Context) error {
+		return s.extensions.RemoveMember(ctx, tc.Tenant.ID, userID, tc.Role)
+	}); err != nil {
 		s.writeMemberError(w, r, err)
 		return
 	}
+	s.sipSockets.closeUser(userID)
 	w.WriteHeader(http.StatusNoContent)
 }
 
 func (s *Server) writeMemberError(w http.ResponseWriter, r *http.Request, err error) {
 	switch {
+	case errors.Is(err, extensions.ErrRevocation):
+		s.writeRevocationError(w, err)
 	case errors.Is(err, sql.ErrNoRows):
 		http.NotFound(w, r)
 	case errors.Is(err, extensions.ErrRoleUnknown):
@@ -462,7 +475,13 @@ func (s *Server) saveRole(w http.ResponseWriter, r *http.Request, name string, c
 	if create {
 		err = s.extensions.CreateRole(r.Context(), requestTenant(r).Tenant.ID, name, body.Description, body.Permissions)
 	} else {
-		err = s.extensions.UpdateRole(r.Context(), requestTenant(r).Tenant.ID, name, body.Description, body.Permissions)
+		err = s.withRevocation(r.Context(), func(ctx context.Context) error {
+			return s.extensions.UpdateRole(ctx, tc.Tenant.ID, name, body.Description, body.Permissions)
+		})
+	}
+	if errors.Is(err, extensions.ErrRevocation) {
+		s.writeRevocationError(w, err)
+		return
 	}
 	if errors.Is(err, extensions.ErrRoleExists) {
 		http.Error(w, "a role with this name already exists", http.StatusConflict)
@@ -1015,6 +1034,10 @@ func (s *Server) sipWebSocketProxy(w http.ResponseWriter, r *http.Request) {
 		_ = upstreamConn.Close()
 		return
 	}
+	socket, _ := r.Context().Value(sipSocketKey{}).(*sipSocket)
+	if !socket.attach(clientConn, upstreamConn) {
+		return
+	}
 	proxyWebSocketPair(clientConn, upstreamConn, s.permissionGranted(r.Context(), tc, "calls.make_call"))
 }
 
@@ -1368,7 +1391,15 @@ func (s *Server) unassignExtension(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	deleted, err := s.extensions.Unassign(r.Context(), requestTenant(r).Tenant.ID, userID, extensionID)
+	var deleted bool
+	err := s.withRevocation(r.Context(), func(ctx context.Context) (err error) {
+		deleted, err = s.extensions.Unassign(ctx, requestTenant(r).Tenant.ID, userID, extensionID)
+		return err
+	})
+	if errors.Is(err, extensions.ErrRevocation) {
+		s.writeRevocationError(w, err)
+		return
+	}
 	if err != nil {
 		s.log.Warn("unassign extension failed", zap.Error(err))
 		http.Error(w, "unable to unassign extension", http.StatusInternalServerError)
@@ -1378,6 +1409,7 @@ func (s *Server) unassignExtension(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
+	s.sipSockets.closeUser(userID)
 	w.WriteHeader(http.StatusNoContent)
 }
 

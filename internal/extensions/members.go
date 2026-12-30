@@ -78,6 +78,34 @@ func (r *Repository) changeMember(ctx context.Context, tenantID, userID, role, a
 	if err = keepsAdministrators(ctx, tx, tenantID, current, role); err != nil {
 		return err
 	}
+	// Removal cuts phone access; so does a role without it, except for a platform
+	// admin, who keeps every permission.
+	cut := role == ""
+	if role != "" {
+		var had, keeps, platformAdmin bool
+		if had, err = roleRegisters(ctx, tx, tenantID, current); err != nil {
+			return err
+		}
+		if keeps, err = roleRegisters(ctx, tx, tenantID, role); err != nil {
+			return err
+		}
+		if err = tx.QueryRowContext(ctx, `SELECT platform_admin FROM users WHERE id=$1::uuid`, userID).Scan(&platformAdmin); err != nil {
+			return err
+		}
+		var exists bool
+		if err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM roles WHERE tenant_id=$1::uuid AND name=$2)`, tenantID, role).Scan(&exists); err != nil {
+			return err
+		}
+		if !exists {
+			return ErrRoleUnknown
+		}
+		cut = had && !keeps && !platformAdmin
+	}
+	if cut {
+		if err = r.revokeAssigned(ctx, tx, userID, tenantID, ""); err != nil {
+			return err
+		}
+	}
 	if role == "" {
 		// An invite still pending for this address would let them back in.
 		if _, err = tx.ExecContext(ctx, `DELETE FROM invite_tenants g USING invites i, users u WHERE g.invite_id=i.id AND g.tenant_id=$1::uuid AND u.id=$2::uuid AND i.accepted_at IS NULL AND lower(i.email)=lower(u.email)`, tenantID, userID); err != nil {

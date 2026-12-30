@@ -156,6 +156,18 @@ func (s *Server) updateExtension(w http.ResponseWriter, r *http.Request) {
 			extension.ProvisioningState = "active"
 		}
 	}
+	// Phones already connected through the gateway do not outlive the softphone.
+	if input.SoftphoneEnabled != nil && !*input.SoftphoneEnabled {
+		users, err := s.extensions.AssignedUsers(r.Context(), tenant.ID, extensionID)
+		if err != nil {
+			s.log.Warn("load extension users failed", zap.Error(err))
+			http.Error(w, "the softphone is off but its connections could not be closed; try again", http.StatusInternalServerError)
+			return
+		}
+		for _, userID := range users {
+			s.sipSockets.closeUser(userID)
+		}
+	}
 	writeJSON(w, extension)
 }
 

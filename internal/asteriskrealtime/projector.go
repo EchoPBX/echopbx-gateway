@@ -388,11 +388,8 @@ func (p *Projector) removeEndpoint(ctx context.Context, endpointID string, withR
 	if !marker.Valid || marker.String != "ECHOPBX_MANAGED=yes" {
 		return errors.New("refusing to remove a PJSIP endpoint not managed by EchoPBX")
 	}
-	if _, err := tx.ExecContext(ctx, `DELETE FROM ps_contacts WHERE endpoint=$1`, endpointID); err != nil {
-		var pqErr *pq.Error
-		if !errors.As(err, &pqErr) || pqErr.Code != "42P01" {
-			return err
-		}
+	if err := deleteContacts(ctx, tx, endpointID); err != nil {
+		return err
 	}
 	for _, table := range []string{"ps_endpoints", "ps_auths", "ps_aors"} {
 		if _, err := tx.ExecContext(ctx, `DELETE FROM `+table+` WHERE id=$1`, endpointID); err != nil {
@@ -407,6 +404,52 @@ func (p *Projector) removeEndpoint(ctx context.Context, endpointID string, withR
 		return err
 	}
 	return tx.Commit()
+}
+
+// RevokeEndpoint replaces a managed endpoint's password and drops its
+// registrations. An endpoint that is not EchoPBX's holds no EchoPBX credential.
+func (p *Projector) RevokeEndpoint(ctx context.Context, endpointID, password string) error {
+	if !p.Ready() {
+		return sql.ErrConnDone
+	}
+	tx, err := p.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err = lockEndpoint(ctx, tx, endpointID); err != nil {
+		return err
+	}
+	var marker sql.NullString
+	err = tx.QueryRowContext(ctx, `SELECT set_var FROM ps_endpoints WHERE id=$1 FOR UPDATE`, endpointID).Scan(&marker)
+	if errors.Is(err, sql.ErrNoRows) || (err == nil && marker.String != "ECHOPBX_MANAGED=yes") {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if _, err = tx.ExecContext(ctx, `UPDATE ps_auths SET password=$2 WHERE id=$1`, endpointID, password); err != nil {
+		return err
+	}
+	if err = deleteContacts(ctx, tx, endpointID); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// deleteContacts drops registrations. Installations that keep them outside
+// Realtime have no ps_contacts table, and a failed statement would otherwise
+// abort the transaction.
+func deleteContacts(ctx context.Context, tx *sql.Tx, endpointID string) error {
+	if _, err := tx.ExecContext(ctx, `SAVEPOINT contacts`); err != nil {
+		return err
+	}
+	_, err := tx.ExecContext(ctx, `DELETE FROM ps_contacts WHERE endpoint=$1`, endpointID)
+	var pqErr *pq.Error
+	if errors.As(err, &pqErr) && pqErr.Code == "42P01" {
+		_, err = tx.ExecContext(ctx, `ROLLBACK TO SAVEPOINT contacts`)
+	}
+	return err
 }
 
 func lockEndpoint(ctx context.Context, tx *sql.Tx, endpointID string) error {

@@ -9,6 +9,7 @@ import (
 	"errors"
 	"net"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -151,6 +152,10 @@ func (r *Repository) UpdateRole(ctx context.Context, tenantID, name, description
 	if systemRole {
 		return ErrSystemRole
 	}
+	registered, err := roleRegisters(ctx, tx, tenantID, name)
+	if err != nil {
+		return err
+	}
 	if _, err = tx.ExecContext(ctx, `UPDATE roles SET description=$3,updated_at=now() WHERE tenant_id=$1::uuid AND name=$2`, tenantID, name, description); err != nil {
 		return err
 	}
@@ -159,6 +164,11 @@ func (r *Repository) UpdateRole(ctx context.Context, tenantID, name, description
 	}
 	if err = insertRolePermissions(ctx, tx, tenantID, name, permissions); err != nil {
 		return err
+	}
+	if registered && !slices.Contains(permissions, "calls.register_extension") {
+		if err = r.membersLosingPhones(ctx, tx, `SELECT m.user_id::text,m.tenant_id::text FROM tenant_memberships m JOIN users u ON u.id=m.user_id WHERE m.tenant_id=$1::uuid AND m.role=$2 AND NOT u.platform_admin ORDER BY m.user_id`, tenantID, name); err != nil {
+			return err
+		}
 	}
 	return tx.Commit()
 }
@@ -231,7 +241,10 @@ func (r *Repository) PermissionsForRole(ctx context.Context, tenantID, role stri
 
 var ErrOIDCUserNotLinked = errors.New("Keycloak identity cannot be linked to an EchoPBX account")
 
-type Repository struct{ db *sql.DB }
+type Repository struct {
+	db     *sql.DB
+	revoke Revoker
+}
 
 func New(cfg config.Config) (*Repository, error) {
 	if cfg.Database.Host == "" {
@@ -483,13 +496,26 @@ func (r *Repository) Assign(ctx context.Context, tenantID, userID, extensionID, 
 	return created, err
 }
 
+// Unassign removes a member's access to an extension and revokes its
+// credentials. It returns false when there was no assignment.
 func (r *Repository) Unassign(ctx context.Context, tenantID, userID, extensionID string) (bool, error) {
-	result, err := r.db.ExecContext(ctx, `DELETE FROM user_extensions WHERE tenant_id=$1::uuid AND user_id=$2::uuid AND extension_id=$3::uuid`, tenantID, userID, extensionID)
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+	if err := r.revokeAssigned(ctx, tx, userID, tenantID, extensionID); err != nil {
+		return false, err
+	}
+	result, err := tx.ExecContext(ctx, `DELETE FROM user_extensions WHERE tenant_id=$1::uuid AND user_id=$2::uuid AND extension_id=$3::uuid`, tenantID, userID, extensionID)
 	if err != nil {
 		return false, err
 	}
 	n, err := result.RowsAffected()
-	return n == 1, err
+	if err != nil || n != 1 {
+		return false, err
+	}
+	return true, tx.Commit()
 }
 
 func (r *Repository) Authenticate(ctx context.Context, email, password string) (User, bool, error) {

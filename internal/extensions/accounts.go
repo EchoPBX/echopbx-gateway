@@ -76,6 +76,9 @@ func (r *Repository) DeleteAccount(ctx context.Context, userID string) error {
 			return err
 		}
 	}
+	if err = r.revokeAssigned(ctx, tx, userID, "", ""); err != nil {
+		return err
+	}
 	if _, err = tx.ExecContext(ctx, `DELETE FROM invites WHERE lower(email)=$1 AND accepted_at IS NULL`, email); err != nil {
 		return err
 	}

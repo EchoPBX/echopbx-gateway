@@ -222,6 +222,13 @@ func (r *Repository) SetPlatformAdmin(ctx context.Context, userID string, admin 
 	if err = requireRow(result); err != nil {
 		return err
 	}
+	if !admin {
+		// Where their own role has no phone access, they had it as an admin.
+		if err = r.membersLosingPhones(ctx, tx, `SELECT user_id::text,tenant_id::text FROM tenant_memberships m WHERE user_id=$1::uuid AND role NOT IN ('owner','admin')
+			AND NOT EXISTS(SELECT 1 FROM role_permissions p WHERE p.tenant_id=m.tenant_id AND p.role_name=m.role AND p.permission='calls.register_extension') ORDER BY tenant_id`, userID); err != nil {
+			return err
+		}
+	}
 	return tx.Commit()
 }
 

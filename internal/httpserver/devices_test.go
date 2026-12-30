@@ -227,3 +227,19 @@ func serve(srv *Server, req *http.Request) *httptest.ResponseRecorder {
 	srv.Router().ServeHTTP(resp, req)
 	return resp
 }
+
+// Not every installation keeps registrations in Realtime.
+func TestDevicesAndRevocationWorkWithoutAContactsTable(t *testing.T) {
+	w := deviceWorld(t)
+	id, _ := w.create(w.alice, w.a, "2001")
+	w.want(204, w.alice, "PUT", "/v1/users/"+w.alice.id+"/extensions/"+id, w.a, "")
+	w.devices(w.alice, w.a, id, `{"externalSipEnabled":true}`)
+	if _, err := w.rt.Migrator.Exec(`DROP TABLE ps_contacts`); err != nil {
+		t.Fatal(err)
+	}
+	w.want(204, w.alice, "DELETE", "/v1/users/"+w.alice.id+"/extensions/"+id, w.a, "")
+	w.devices(w.alice, w.a, id, `{"externalSipEnabled":false}`)
+	if got := w.endpoints(); got != "echopbx_2001" {
+		t.Errorf("endpoints: %s", got)
+	}
+}

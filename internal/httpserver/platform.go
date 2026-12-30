@@ -1,6 +1,7 @@
 package httpserver
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -128,7 +129,9 @@ func (s *Server) setPlatformAdmin(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "platformAdmin is required", http.StatusBadRequest)
 		return
 	}
-	if err := s.extensions.SetPlatformAdmin(r.Context(), chi.URLParam(r, "userID"), *input.PlatformAdmin); err != nil {
+	if err := s.withRevocation(r.Context(), func(ctx context.Context) error {
+		return s.extensions.SetPlatformAdmin(ctx, chi.URLParam(r, "userID"), *input.PlatformAdmin)
+	}); err != nil {
 		s.writePlatformError(w, r, err)
 		return
 	}
@@ -145,15 +148,20 @@ func (s *Server) deleteAccount(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "you cannot delete yourself", http.StatusConflict)
 		return
 	}
-	if err := s.extensions.DeleteAccount(r.Context(), userID); err != nil {
+	if err := s.withRevocation(r.Context(), func(ctx context.Context) error {
+		return s.extensions.DeleteAccount(ctx, userID)
+	}); err != nil {
 		s.writePlatformError(w, r, err)
 		return
 	}
+	s.sipSockets.closeUser(userID)
 	w.WriteHeader(http.StatusNoContent)
 }
 
 func (s *Server) writePlatformError(w http.ResponseWriter, r *http.Request, err error) {
 	switch {
+	case errors.Is(err, extensions.ErrRevocation):
+		s.writeRevocationError(w, err)
 	case errors.Is(err, sql.ErrNoRows):
 		http.NotFound(w, r)
 	case errors.Is(err, extensions.ErrTenantName):
