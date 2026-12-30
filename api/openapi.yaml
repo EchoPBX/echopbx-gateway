@@ -312,7 +312,7 @@ paths:
   /v1/extensions/{extensionID}/sip-account:
     post:
       summary: Generate a new password for the external SIP account
-      description: For extensions.manage, or a user assigned to the extension with calls.register_extension. The password is returned only by this response.
+      description: For extensions.manage, or a user assigned to the extension with calls.register_extension and calls.make_call. The password is returned only by this response.
       security: [{ bearerAuth: [] }, { sessionCookie: [] }]
       parameters:
         - { name: extensionID, in: path, required: true, schema: { type: string, format: uuid } }

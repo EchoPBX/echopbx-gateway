@@ -96,8 +96,11 @@ Routes name the extension and ring every device that is switched on.
 The Realtime `ps_endpoints` table needs `rtp_symmetric`, `force_rport` and
 `rewrite_contact`, which Asterisk's own schema has.
 
+A SIP password is given to administrators, and to assigned users who have both
+`calls.register_extension` and `calls.make_call`.
+
 Unassigning, removing a member, deleting an account and taking away
-`calls.register_extension` replace both passwords, delete the registrations in
+`calls.register_extension` or `calls.make_call` replace both passwords, delete the registrations in
 `ps_contacts` and close the softphone connections. If Asterisk Realtime cannot be
 updated the request fails with 502, nothing is changed, and it can be repeated.
 Calls already in progress are not hung up.

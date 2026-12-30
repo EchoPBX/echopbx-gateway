@@ -89,6 +89,31 @@ func (s *Server) resolveTenant(ctx context.Context, a access, requested string) 
 	return tc, nil
 }
 
+// stillGranted asks the database again, for secrets about to leave: a revocation
+// may have committed since the request was authorised.
+func (s *Server) stillGranted(ctx context.Context, userID, tenantID string, permissions ...string) (bool, error) {
+	if s.extensions == nil {
+		return true, nil
+	}
+	account, err := s.loadAccess(ctx, userID)
+	if err != nil {
+		return false, err
+	}
+	tc, err := s.resolveTenant(ctx, account, tenantID)
+	if errors.Is(err, errTenantDenied) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	for _, permission := range permissions {
+		if !s.permissionGranted(ctx, tc, permission) {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
 // tenantRoute requires a session and a tenant the caller may use.
 func (s *Server) tenantRoute(next http.HandlerFunc) http.HandlerFunc {
 	return s.auth(s.requireTenant(next))

@@ -78,15 +78,16 @@ func (r *Repository) changeMember(ctx context.Context, tenantID, userID, role, a
 	if err = keepsAdministrators(ctx, tx, tenantID, current, role); err != nil {
 		return err
 	}
-	// Removal cuts phone access; so does a role without it, except for a platform
-	// admin, who keeps every permission.
+	// Removal cuts phone access; so does a role with less of it, except for a
+	// platform admin, who keeps every permission.
 	cut := role == ""
 	if role != "" {
-		var had, keeps, platformAdmin bool
-		if had, err = roleRegisters(ctx, tx, tenantID, current); err != nil {
+		var had, keeps []string
+		var platformAdmin bool
+		if had, err = rolePhonePermissions(ctx, tx, tenantID, current); err != nil {
 			return err
 		}
-		if keeps, err = roleRegisters(ctx, tx, tenantID, role); err != nil {
+		if keeps, err = rolePhonePermissions(ctx, tx, tenantID, role); err != nil {
 			return err
 		}
 		if err = tx.QueryRowContext(ctx, `SELECT platform_admin FROM users WHERE id=$1::uuid`, userID).Scan(&platformAdmin); err != nil {
@@ -99,7 +100,7 @@ func (r *Repository) changeMember(ctx context.Context, tenantID, userID, role, a
 		if !exists {
 			return ErrRoleUnknown
 		}
-		cut = had && !keeps && !platformAdmin
+		cut = losesPhoneAccess(had, keeps) && !platformAdmin
 	}
 	if cut {
 		if err = r.revokeAssigned(ctx, tx, userID, tenantID, ""); err != nil {

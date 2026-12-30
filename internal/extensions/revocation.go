@@ -45,7 +45,14 @@ func (r *Repository) revokeAssigned(ctx context.Context, tx *sql.Tx, userID, ten
 	if r.revoke == nil {
 		return nil
 	}
-	rows, err := tx.QueryContext(ctx, `SELECT e.tenant_id::text,t.number,e.id::text,e.sip_endpoint_id,e.provisioning_state,
+	// Locking the memberships holds back new assignments, which would otherwise
+	// hand out a password this change does not replace.
+	if _, err := tx.ExecContext(ctx, `SELECT 1 FROM tenant_memberships WHERE user_id=$1::uuid AND ($2='' OR tenant_id::text=lower($2)) ORDER BY tenant_id FOR UPDATE`, userID, tenantID); err != nil {
+		return noRowsForBadID(err)
+	}
+	// sip_enabled is read so that a database without migration 013 fails here,
+	// before Asterisk is given passwords that could not be stored.
+	rows, err := tx.QueryContext(ctx, `SELECT e.tenant_id::text,t.number,e.id::text,e.sip_endpoint_id,e.provisioning_state,e.sip_enabled,
 			ARRAY(SELECT a.user_id::text FROM user_extensions a WHERE a.extension_id=e.id)
 		FROM extensions e JOIN tenants t ON t.id=e.tenant_id JOIN user_extensions ue ON ue.tenant_id=e.tenant_id AND ue.extension_id=e.id
 		WHERE ue.user_id=$1::uuid AND ($2='' OR e.tenant_id::text=lower($2)) AND ($3='' OR e.id::text=lower($3))
@@ -58,7 +65,8 @@ func (r *Repository) revokeAssigned(ctx context.Context, tx *sql.Tx, userID, ten
 	for rows.Next() {
 		var a Revoked
 		var users pq.StringArray
-		if err := rows.Scan(&a.TenantID, &a.TenantNumber, &a.ExtensionID, &a.EndpointID, &a.State, &users); err != nil {
+		var external bool
+		if err := rows.Scan(&a.TenantID, &a.TenantNumber, &a.ExtensionID, &a.EndpointID, &a.State, &external, &users); err != nil {
 			return err
 		}
 		a.Users = users
@@ -81,14 +89,23 @@ func (r *Repository) revokeAssigned(ctx context.Context, tx *sql.Tx, userID, ten
 	return nil
 }
 
-// roleRegisters reports whether members holding a role may use a phone.
-func roleRegisters(ctx context.Context, tx *sql.Tx, tenantID, role string) (bool, error) {
+// phonePermissions let a member use a phone. An extension's password both
+// registers it and places calls, so losing either one revokes it.
+var phonePermissions = []string{"calls.register_extension", "calls.make_call"}
+
+// rolePhonePermissions are the phone permissions members holding a role have.
+func rolePhonePermissions(ctx context.Context, tx *sql.Tx, tenantID, role string) ([]string, error) {
 	if slices.ContainsFunc([]string{"owner", "admin"}, func(name string) bool { return strings.EqualFold(name, role) }) {
-		return true, nil
+		return phonePermissions, nil
 	}
-	var ok bool
-	err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM role_permissions WHERE tenant_id=$1::uuid AND role_name=$2 AND permission='calls.register_extension')`, tenantID, role).Scan(&ok)
-	return ok, err
+	var held pq.StringArray
+	err := tx.QueryRowContext(ctx, `SELECT ARRAY(SELECT permission FROM role_permissions WHERE tenant_id=$1::uuid AND role_name=$2 AND permission=ANY($3))`, tenantID, role, pq.Array(phonePermissions)).Scan(&held)
+	return held, err
+}
+
+// losesPhoneAccess reports whether a phone permission held before is gone.
+func losesPhoneAccess(before, after []string) bool {
+	return slices.ContainsFunc(before, func(permission string) bool { return !slices.Contains(after, permission) })
 }
 
 // membersLosingPhones revokes for the members selected by query, which yields

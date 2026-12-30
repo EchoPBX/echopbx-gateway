@@ -121,7 +121,7 @@ type trigger struct {
 	do      func(w *revocationWorld) *httptest.ResponseRecorder
 }
 
-const deskRole = `{"name":"desk","permissions":["calls.register_extension"]}`
+const deskRole = `{"name":"desk","permissions":["calls.register_extension","calls.make_call"]}`
 
 var triggers = []trigger{
 	{name: "unassign", do: func(w *revocationWorld) *httptest.ResponseRecorder {

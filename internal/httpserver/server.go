@@ -1261,6 +1261,15 @@ func (s *Server) softphoneConfig(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "softphone media relay credentials are unavailable", http.StatusServiceUnavailable)
 		return
 	}
+	// Checked again now that the password has been read.
+	if allowed, err := s.stillGranted(r.Context(), userID, tc.Tenant.ID, "calls.register_extension"); err != nil {
+		s.log.Warn("verify softphone access failed", zap.Error(err))
+		http.Error(w, "unable to verify access", http.StatusInternalServerError)
+		return
+	} else if !allowed {
+		http.Error(w, "permission denied", http.StatusForbidden)
+		return
+	}
 	w.Header().Set("Cache-Control", "no-store, private")
 	w.Header().Set("Pragma", "no-cache")
 	w.Header().Set("Content-Type", "application/json")

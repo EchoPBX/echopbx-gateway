@@ -189,8 +189,9 @@ func sipTransportProtocol(name string) string {
 }
 
 // newSIPAccount replaces the external account's password and returns it, the
-// only time it is ever shown. Administrators and the users assigned to the
-// extension may ask.
+// only time it is ever shown. Administrators may ask, and so may users assigned
+// to the extension who can register it and place calls: a phone using the
+// password does not go through the proxy that enforces calls.make_call.
 func (s *Server) newSIPAccount(w http.ResponseWriter, r *http.Request) {
 	if s.extensions == nil {
 		http.Error(w, "extension service unavailable", http.StatusServiceUnavailable)
@@ -209,12 +210,23 @@ func (s *Server) newSIPAccount(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	tc := requestTenant(r)
-	admin := s.permissionGranted(r.Context(), tc, "extensions.manage")
-	if !admin && !s.requirePermission(w, r, "calls.register_extension") {
-		return
-	}
 	s.asteriskMu.Lock()
 	defer s.asteriskMu.Unlock()
+	// Permissions are asked under the lock, which revocations also hold.
+	admin, err := s.stillGranted(r.Context(), userID, tc.Tenant.ID, "extensions.manage")
+	allowed := admin
+	if err == nil && !admin {
+		allowed, err = s.stillGranted(r.Context(), userID, tc.Tenant.ID, "calls.register_extension", "calls.make_call")
+	}
+	if err != nil {
+		s.log.Warn("verify SIP account access failed", zap.Error(err))
+		http.Error(w, "unable to verify access", http.StatusInternalServerError)
+		return
+	}
+	if !allowed {
+		http.Error(w, "permission denied", http.StatusForbidden)
+		return
+	}
 	extension, endpointID, assigned, err := s.extensions.ExternalAccount(r.Context(), tc.Tenant.ID, userID, extensionID)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		s.log.Warn("load extension SIP account failed", zap.Error(err))

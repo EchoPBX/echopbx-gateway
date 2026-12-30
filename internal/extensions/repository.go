@@ -9,7 +9,6 @@ import (
 	"errors"
 	"net"
 	"net/url"
-	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -152,7 +151,7 @@ func (r *Repository) UpdateRole(ctx context.Context, tenantID, name, description
 	if systemRole {
 		return ErrSystemRole
 	}
-	registered, err := roleRegisters(ctx, tx, tenantID, name)
+	had, err := rolePhonePermissions(ctx, tx, tenantID, name)
 	if err != nil {
 		return err
 	}
@@ -165,7 +164,7 @@ func (r *Repository) UpdateRole(ctx context.Context, tenantID, name, description
 	if err = insertRolePermissions(ctx, tx, tenantID, name, permissions); err != nil {
 		return err
 	}
-	if registered && !slices.Contains(permissions, "calls.register_extension") {
+	if losesPhoneAccess(had, permissions) {
 		if err = r.membersLosingPhones(ctx, tx, `SELECT m.user_id::text,m.tenant_id::text FROM tenant_memberships m JOIN users u ON u.id=m.user_id WHERE m.tenant_id=$1::uuid AND m.role=$2 AND NOT u.platform_admin ORDER BY m.user_id`, tenantID, name); err != nil {
 			return err
 		}
