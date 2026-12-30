@@ -1,8 +1,13 @@
 package httpserver
 
 import (
+	"encoding/json"
+	"errors"
+	"regexp"
 	"strings"
 	"testing"
+
+	"github.com/EchoPBX/echopbx-gateway/internal/extensions"
 )
 
 const (
@@ -229,4 +234,254 @@ func TestSyncFailureNeverStaysActive(t *testing.T) {
 		t.Errorf("state %s", w.lineState(line))
 	}
 	w.want(502, w.alice, "DELETE", "/v1/dialplan/echopbx-internal/9", w.a, "")
+}
+
+// lineWorld has 2001 routed in both tenants.
+func lineWorld(t *testing.T) *contextWorld {
+	t.Helper()
+	w := deviceWorld(t)
+	w.create(w.alice, w.a, "2001")
+	w.create(w.bob, w.b, "2001")
+	return w
+}
+
+func (w *contextWorld) addLine(who person, tenantID, name string) extensions.SIPTrunk {
+	w.t.Helper()
+	var out extensions.SIPTrunk
+	body := w.want(201, who, "POST", "/v1/sip-trunks", tenantID, `{"name":"`+name+`","provider":"gxw4108","inboundNumber":"2001"}`)
+	if err := json.Unmarshal([]byte(body), &out); err != nil {
+		w.t.Fatal(err)
+	}
+	return out
+}
+
+func (w *contextWorld) linePassword(who person, tenantID, id string) sipAccount {
+	w.t.Helper()
+	resp := w.do(who, "POST", "/v1/sip-trunks/"+id+"/sip-account", tenantID, "")
+	if resp.Code != 200 || resp.Header().Get("Cache-Control") != "no-store, private" {
+		w.t.Fatalf("sip-account: %d %q %s", resp.Code, resp.Header().Get("Cache-Control"), resp.Body)
+	}
+	var out sipAccount
+	if err := json.Unmarshal(resp.Body.Bytes(), &out); err != nil {
+		w.t.Fatal(err)
+	}
+	return out
+}
+
+func (w *contextWorld) storedLinePassword(id string) string {
+	w.t.Helper()
+	var sealed []byte
+	if err := w.db.Migrator.QueryRow(`SELECT secret_ciphertext FROM sip_trunks WHERE id=$1`, id).Scan(&sealed); err != nil {
+		w.t.Fatal(err)
+	}
+	plain, err := w.srv.secretBox.Open(sealed)
+	if err != nil {
+		w.t.Fatal(err)
+	}
+	return string(plain)
+}
+
+func TestCreateLineRegistersIt(t *testing.T) {
+	w := lineWorld(t)
+	raw := w.want(201, w.alice, "POST", "/v1/sip-trunks", w.a, `{"name":"Front","provider":"gxw4108","inboundNumber":"2001"}`)
+	var line extensions.SIPTrunk
+	if err := json.Unmarshal([]byte(raw), &line); err != nil {
+		t.Fatal(err)
+	}
+	if line.ProvisioningState != "active" || line.AuthType != "credentials" || line.InboundNumber != "2001" || !line.HasCredentials || !regexp.MustCompile(`^8[0-9]{9}$`).MatchString(line.AuthUsername) {
+		t.Fatalf("line: %s", raw)
+	}
+	password := w.storedLinePassword(line.ID)
+	if !regexp.MustCompile(`^[0-9a-f]{32}$`).MatchString(password) || w.password(line.AuthUsername) != password {
+		t.Error("Asterisk does not have the stored 32 hex password")
+	}
+	list := w.want(200, w.alice, "GET", "/v1/sip-trunks", w.a, "")
+	if strings.Contains(raw+list, password) {
+		t.Error("the password is in a response")
+	}
+	if got := w.value(`SELECT count(*)::text FROM sip_trunks WHERE position(convert_to($1,'UTF8') IN secret_ciphertext) > 0`, password); got != "0" {
+		t.Error("the password is stored in clear")
+	}
+	if got := w.asterisk(`SELECT context || ' ' || transport || ' ' || identify_by FROM ps_endpoints WHERE id='` + line.AuthUsername + `'`); got != "echopbx-t001-inbound transport-udp username" {
+		t.Errorf("endpoint: %s", got)
+	}
+	if !strings.Contains(w.declared(), "echopbx-t001-inbound") {
+		t.Errorf("declared: %s", w.declared())
+	}
+	if got := w.rows("echopbx-t001-inbound", line.AuthUsername); !strings.Contains(got, "PJSIP/echopbx_2001,30,i") {
+		t.Errorf("inbound:\n%s", got)
+	}
+	// Another tenant's line gets that tenant's context.
+	other := w.addLine(w.bob, w.b, "Front")
+	if got := w.asterisk(`SELECT context FROM ps_endpoints WHERE id='` + other.AuthUsername + `'`); got != "echopbx-t002-inbound" {
+		t.Errorf("tenant 2 endpoint context: %s", got)
+	}
+}
+
+func TestLineCredentialsIgnoreClientInput(t *testing.T) {
+	w := lineWorld(t)
+	for _, extra := range []string{`"sipDomain":"sip.example.test"`, `"outboundProxy":"p.example.test"`, `"authType":"ip_acl"`, `"authUsername":"echopbx_2001"`, `"password":"a-long-enough-password"`} {
+		w.want(400, w.alice, "POST", "/v1/sip-trunks", w.a, `{"name":"Front","provider":"gxw4108","inboundNumber":"2001",`+extra+`}`)
+	}
+	// The destination has to be a routed number of the tenant that stays put.
+	w.want(400, w.alice, "POST", "/v1/sip-trunks", w.a, `{"name":"Front","provider":"gxw4108"}`)
+	w.want(400, w.alice, "POST", "/v1/sip-trunks", w.a, `{"name":"Front","provider":"gxw4108","inboundNumber":"2999"}`)
+	w.want(400, w.alice, "POST", "/v1/sip-trunks", w.a, `{"name":"Front","provider":"gxw4108","inboundNumber":"_9X."}`)
+	w.want(200, w.alice, "PUT", "/v1/dialplan/echopbx-internal/9", w.a, `{"steps":[{"kind":"goto","context":"echopbx-internal","extension":"2001","priority":"1"}]}`)
+	w.want(400, w.alice, "POST", "/v1/sip-trunks", w.a, `{"name":"Front","provider":"gxw4108","inboundNumber":"9"}`)
+	w.want(400, w.alice, "POST", "/v1/sip-trunks", w.a, `{"name":"Front","sipDomain":"sip.example.test","inboundNumber":"2001"}`)
+	if got := w.value(`SELECT count(*)::text FROM sip_trunks`); got != "0" {
+		t.Errorf("%s trunks were created", got)
+	}
+	w.addLine(w.alice, w.a, "Front")
+	w.want(409, w.alice, "POST", "/v1/sip-trunks", w.a, `{"name":"Front","provider":"gxw4108","inboundNumber":"2001"}`)
+}
+
+func TestAGenericTrunkCannotBecomeALine(t *testing.T) {
+	w := lineWorld(t)
+	var trunk extensions.SIPTrunk
+	if err := json.Unmarshal([]byte(w.want(201, w.alice, "POST", "/v1/sip-trunks", w.a, `{"name":"Carrier","sipDomain":"sip.example.test"}`)), &trunk); err != nil {
+		t.Fatal(err)
+	}
+	w.want(409, w.alice, "PUT", "/v1/sip-trunks/"+trunk.ID, w.a, `{"name":"Carrier","provider":"gxw4108","inboundNumber":"2001"}`)
+	w.want(400, w.alice, "PUT", "/v1/sip-trunks/"+trunk.ID, w.a, `{"name":"Carrier","sipDomain":"sip.example.test","inboundNumber":"2001"}`)
+	w.want(404, w.alice, "POST", "/v1/sip-trunks/"+trunk.ID+"/sip-account", w.a, "")
+	w.want(404, w.alice, "POST", "/v1/sip-trunks/"+trunk.ID+"/provision", w.a, "")
+	line := w.addLine(w.alice, w.a, "Front")
+	w.want(409, w.alice, "PUT", "/v1/sip-trunks/"+line.ID, w.a, `{"name":"Front","provider":"generic","sipDomain":"sip.example.test"}`)
+	w.want(400, w.alice, "PUT", "/v1/sip-trunks/"+line.ID, w.a, `{"name":"Front","inboundNumber":"2001","authUsername":"echopbx_2001"}`)
+	w.want(400, w.alice, "PUT", "/v1/sip-trunks/"+line.ID, w.a, `{"name":"Front","inboundNumber":"2999"}`)
+	w.want(200, w.alice, "PUT", "/v1/dialplan/echopbx-internal/9", w.a, `{"steps":[{"kind":"answer"}]}`)
+	w.want(204, w.alice, "PUT", "/v1/sip-trunks/"+line.ID, w.a, `{"name":"Gate","inboundNumber":"9"}`)
+	if got := w.rows("echopbx-t001-inbound", line.AuthUsername); !strings.Contains(got, "Answer") || strings.Contains(got, "Dial") {
+		t.Errorf("inbound after the change:\n%s", got)
+	}
+	if got := w.value(`SELECT concat_ws(' ',name,inbound_number,provider,auth_username) FROM sip_trunks WHERE id=$1`, line.ID); got != "Gate 9 gxw4108 "+line.AuthUsername {
+		t.Errorf("stored: %s", got)
+	}
+}
+
+func TestAnotherTenantCannotTouchALine(t *testing.T) {
+	w := lineWorld(t)
+	line := w.addLine(w.bob, w.b, "Front")
+	before, rows, password := w.value(`SELECT s::text FROM sip_trunks s WHERE id=$1`, line.ID), w.routes(), w.password(line.AuthUsername)
+	w.want(404, w.alice, "PUT", "/v1/sip-trunks/"+line.ID, w.a, `{"name":"x","inboundNumber":"2001"}`)
+	w.want(404, w.alice, "DELETE", "/v1/sip-trunks/"+line.ID, w.a, "")
+	w.want(404, w.alice, "POST", "/v1/sip-trunks/"+line.ID+"/sip-account", w.a, "")
+	w.want(404, w.alice, "POST", "/v1/sip-trunks/"+line.ID+"/provision", w.a, "")
+	w.want(403, w.alice, "POST", "/v1/sip-trunks/"+line.ID+"/sip-account", w.b, "")
+	agent := w.person("agent@example.test", w.b, "agent")
+	w.want(403, agent, "POST", "/v1/sip-trunks/"+line.ID+"/sip-account", w.b, "")
+	if w.value(`SELECT s::text FROM sip_trunks s WHERE id=$1`, line.ID) != before || w.routes() != rows || w.password(line.AuthUsername) != password {
+		t.Error("a refused request changed the line")
+	}
+}
+
+func TestNewPasswordReplacesTheOld(t *testing.T) {
+	w := lineWorld(t)
+	line := w.addLine(w.alice, w.a, "Front")
+	old := w.password(line.AuthUsername)
+	if _, err := w.rt.Migrator.Exec(`INSERT INTO ps_contacts(id,endpoint) VALUES('a',$1)`, line.AuthUsername); err != nil {
+		t.Fatal(err)
+	}
+	got := w.linePassword(w.alice, w.a, line.ID)
+	if got.Server != "pbx.example.test:5060" || got.Username != line.AuthUsername || got.Transport != "udp" || len(got.Password) != 32 || got.Password == old {
+		t.Errorf("account: %s %s %s", got.Server, got.Username, got.Transport)
+	}
+	if w.password(line.AuthUsername) != got.Password || w.storedLinePassword(line.ID) != got.Password {
+		t.Error("Asterisk or EchoPBX does not have the new password")
+	}
+	if n := w.asterisk(`SELECT count(*)::text FROM ps_contacts`); n != "0" {
+		t.Error("the old registration stayed")
+	}
+
+	if _, err := w.rt.Migrator.Exec(`REVOKE INSERT, UPDATE, DELETE ON ps_auths FROM echopbx_app`); err != nil {
+		t.Fatal(err)
+	}
+	if resp := w.do(w.alice, "POST", "/v1/sip-trunks/"+line.ID+"/sip-account", w.a, ""); resp.Code != 502 || strings.Contains(resp.Body.String(), "password\":") {
+		t.Errorf("failed change: %d %s", resp.Code, resp.Body)
+	}
+	if w.lineState(line.ID) != "error" {
+		t.Errorf("state %s", w.lineState(line.ID))
+	}
+	w.want(502, w.alice, "POST", "/v1/sip-trunks/"+line.ID+"/provision", w.a, "")
+	if _, err := w.rt.Migrator.Exec(`GRANT INSERT, UPDATE, DELETE ON ps_auths TO echopbx_app`); err != nil {
+		t.Fatal(err)
+	}
+	w.want(204, w.alice, "POST", "/v1/sip-trunks/"+line.ID+"/provision", w.a, "")
+	if w.lineState(line.ID) != "active" || w.password(line.AuthUsername) != w.storedLinePassword(line.ID) {
+		t.Errorf("after retry: %s", w.lineState(line.ID))
+	}
+
+	w.srv.cfg.AsteriskRealtime.SIPAddress = ""
+	w.want(503, w.alice, "POST", "/v1/sip-trunks/"+line.ID+"/sip-account", w.a, "")
+	w.srv.cfg.AsteriskRealtime.TenantContexts = false
+	w.want(409, w.alice, "POST", "/v1/sip-trunks/"+line.ID+"/sip-account", w.a, "")
+	w.want(409, w.alice, "POST", "/v1/sip-trunks/"+line.ID+"/provision", w.a, "")
+}
+
+func TestALineThatCannotBePublishedIsNotActive(t *testing.T) {
+	w := lineWorld(t)
+	w.reload.err = errors.New("HTTP 403")
+	line := w.addLine(w.alice, w.a, "Front")
+	if line.ProvisioningState != "error" || w.lineState(line.ID) != "error" {
+		t.Fatalf("state %s", line.ProvisioningState)
+	}
+	w.reload.err = nil
+	w.want(204, w.alice, "POST", "/v1/sip-trunks/"+line.ID+"/provision", w.a, "")
+	if w.lineState(line.ID) != "active" {
+		t.Errorf("state %s", w.lineState(line.ID))
+	}
+}
+
+func TestDeleteRemovesEveryTrace(t *testing.T) {
+	w := lineWorld(t)
+	first, second := w.addLine(w.alice, w.a, "A"), w.addLine(w.alice, w.a, "B")
+	id := w.value(`SELECT id::text FROM extensions WHERE tenant_id=$1`, w.a)
+	w.outside(w.alice, w.a, id, true)
+	w.want(204, w.alice, "DELETE", "/v1/sip-trunks/"+first.ID, w.a, "")
+	if got := w.rows("echopbx-internal", "_0X."); strings.Contains(got, first.AuthUsername) || !strings.Contains(got, second.AuthUsername) {
+		t.Errorf("outside pattern:\n%s", got)
+	}
+	// Removal still works after the flag is turned off again.
+	w.srv.cfg.AsteriskRealtime.TenantContexts = false
+	w.want(204, w.alice, "DELETE", "/v1/sip-trunks/"+second.ID, w.a, "")
+	if got := w.asterisk(`SELECT concat((SELECT count(*) FROM ps_endpoints WHERE id LIKE '8%'),(SELECT count(*) FROM ps_auths WHERE id LIKE '8%'),(SELECT count(*) FROM ps_aors WHERE id LIKE '8%'),(SELECT count(*) FROM extensions WHERE context LIKE '%-inbound' OR exten='_0X.'))`); got != "0000" {
+		t.Errorf("left behind: %s", got)
+	}
+	if got := w.value(`SELECT count(*)::text FROM sip_trunks`); got != "0" {
+		t.Errorf("rows left: %s", got)
+	}
+}
+
+func TestFailedDeleteKeepsTheLine(t *testing.T) {
+	w := lineWorld(t)
+	line := w.addLine(w.alice, w.a, "Front")
+	for _, table := range []string{"ps_endpoints", "extensions"} {
+		if _, err := w.rt.Migrator.Exec(`REVOKE DELETE ON ` + table + ` FROM echopbx_app`); err != nil {
+			t.Fatal(err)
+		}
+		w.want(502, w.alice, "DELETE", "/v1/sip-trunks/"+line.ID, w.a, "")
+		if w.lineState(line.ID) != "error" {
+			t.Errorf("%s: state %s", table, w.lineState(line.ID))
+		}
+		if _, err := w.rt.Migrator.Exec(`GRANT DELETE ON ` + table + ` TO echopbx_app`); err != nil {
+			t.Fatal(err)
+		}
+	}
+	w.want(204, w.alice, "DELETE", "/v1/sip-trunks/"+line.ID, w.a, "")
+}
+
+func TestFlagOffLineStaysPending(t *testing.T) {
+	w := lineWorld(t)
+	w.srv.cfg.AsteriskRealtime.TenantContexts = false
+	before := w.routes() + w.endpoints()
+	line := w.addLine(w.alice, w.a, "Front")
+	id := w.value(`SELECT id::text FROM extensions WHERE tenant_id=$1`, w.a)
+	w.outside(w.alice, w.a, id, true)
+	w.want(204, w.alice, "PUT", "/v1/sip-trunks/"+line.ID, w.a, `{"name":"Front","inboundNumber":"2001"}`)
+	if line.ProvisioningState != "pending" || w.lineState(line.ID) != "pending" || w.routes()+w.endpoints() != before || w.declared() != "echopbx-t002-internal" {
+		t.Errorf("flag off touched Asterisk: %s\n%s\n%s", line.ProvisioningState, w.routes(), w.declared())
+	}
+	w.want(204, w.alice, "DELETE", "/v1/sip-trunks/"+line.ID, w.a, "")
 }

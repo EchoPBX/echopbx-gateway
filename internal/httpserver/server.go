@@ -198,6 +198,8 @@ func (s *Server) routes() {
 	s.r.Post("/v1/sip-trunks", s.tenantRoute(s.createSIPTrunk))
 	s.r.Put("/v1/sip-trunks/{trunkID}", s.tenantRoute(s.updateSIPTrunk))
 	s.r.Delete("/v1/sip-trunks/{trunkID}", s.tenantRoute(s.deleteSIPTrunk))
+	s.r.Post("/v1/sip-trunks/{trunkID}/sip-account", s.tenantRoute(s.newLineAccount))
+	s.r.Post("/v1/sip-trunks/{trunkID}/provision", s.tenantRoute(s.provisionLine))
 	s.r.Get("/v1/users", s.tenantRoute(s.listUsers))
 	s.r.Get("/v1/users/{userID}", s.tenantRoute(s.getUser))
 	s.r.Get("/v1/users/{userID}/extensions", s.tenantRoute(s.listUserExtensions))
