@@ -78,9 +78,9 @@ func (r *Repository) changeMember(ctx context.Context, tenantID, userID, role, a
 	if err = keepsAdministrators(ctx, tx, tenantID, current, role); err != nil {
 		return err
 	}
-	// Removal cuts phone access; so does a role with less of it, except for a
-	// platform admin, who keeps every permission.
-	cut := role == ""
+	// Removal cuts all access; a role with less of it cuts what is lost, except
+	// for a platform admin, who keeps every permission.
+	access := everything
 	if role != "" {
 		var had, keeps []string
 		var platformAdmin bool
@@ -100,12 +100,13 @@ func (r *Repository) changeMember(ctx context.Context, tenantID, userID, role, a
 		if !exists {
 			return ErrRoleUnknown
 		}
-		cut = losesPhoneAccess(had, keeps) && !platformAdmin
-	}
-	if cut {
-		if err = r.revokeAssigned(ctx, tx, userID, tenantID, ""); err != nil {
-			return err
+		access = lost(had, keeps)
+		if platformAdmin {
+			access = lostAccess{}
 		}
+	}
+	if err = r.revokeLost(ctx, tx, userID, tenantID, "", access); err != nil {
+		return err
 	}
 	if role == "" {
 		// An invite still pending for this address would let them back in.

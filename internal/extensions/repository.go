@@ -164,8 +164,8 @@ func (r *Repository) UpdateRole(ctx context.Context, tenantID, name, description
 	if err = insertRolePermissions(ctx, tx, tenantID, name, permissions); err != nil {
 		return err
 	}
-	if losesPhoneAccess(had, permissions) {
-		if err = r.membersLosingPhones(ctx, tx, `SELECT m.user_id::text,m.tenant_id::text FROM tenant_memberships m JOIN users u ON u.id=m.user_id WHERE m.tenant_id=$1::uuid AND m.role=$2 AND NOT u.platform_admin ORDER BY m.user_id`, tenantID, name); err != nil {
+	if access := lost(had, permissions); !access.nothing() {
+		if err = r.membersLosing(ctx, tx, access, `SELECT m.user_id::text,m.tenant_id::text FROM tenant_memberships m JOIN users u ON u.id=m.user_id WHERE m.tenant_id=$1::uuid AND m.role=$2 AND NOT u.platform_admin ORDER BY m.user_id`, tenantID, name); err != nil {
 			return err
 		}
 	}
@@ -372,6 +372,13 @@ func (r *Repository) ExternalAccount(ctx context.Context, tenantID, userID, exte
 	return e, endpointID, assigned, err
 }
 
+// RecordExternalIssue notes who was given the current external password, or
+// nobody when userID is empty. Call it once Asterisk holds that password.
+func (r *Repository) RecordExternalIssue(ctx context.Context, tenantID, extensionID, userID string) error {
+	_, err := r.db.ExecContext(ctx, `UPDATE extensions SET sip_password_external_issued_to=NULLIF($3,'')::uuid,updated_at=now() WHERE tenant_id=$1::uuid AND id=$2::uuid`, tenantID, extensionID, userID)
+	return err
+}
+
 // SetExternalPassword replaces the password of a switched-on external account.
 func (r *Repository) SetExternalPassword(ctx context.Context, tenantID, extensionID string, ciphertext []byte) error {
 	result, err := r.db.ExecContext(ctx, `UPDATE extensions SET sip_password_external_ciphertext=$3,updated_at=now() WHERE tenant_id=$1::uuid AND id=$2::uuid AND enabled=TRUE AND sip_enabled=TRUE`, tenantID, extensionID, ciphertext)
@@ -503,7 +510,7 @@ func (r *Repository) Unassign(ctx context.Context, tenantID, userID, extensionID
 		return false, err
 	}
 	defer tx.Rollback()
-	if err := r.revokeAssigned(ctx, tx, userID, tenantID, extensionID); err != nil {
+	if err := r.revokeLost(ctx, tx, userID, tenantID, extensionID, lostAccess{assigned: true}); err != nil {
 		return false, err
 	}
 	result, err := tx.ExecContext(ctx, `DELETE FROM user_extensions WHERE tenant_id=$1::uuid AND user_id=$2::uuid AND extension_id=$3::uuid`, tenantID, userID, extensionID)

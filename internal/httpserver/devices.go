@@ -89,6 +89,19 @@ func (s *Server) newSealedPassword() (string, []byte, error) {
 	return password, ciphertext, err
 }
 
+// closeSoftphones closes the connections of everyone assigned to an extension.
+func (s *Server) closeSoftphones(ctx context.Context, tenantID, extensionID string) error {
+	// A client that goes away must not leave them open.
+	users, err := s.extensions.AssignedUsers(context.WithoutCancel(ctx), tenantID, extensionID)
+	if err != nil {
+		return err
+	}
+	for _, userID := range users {
+		s.sipSockets.closeUser(userID)
+	}
+	return nil
+}
+
 // updateExtension renames an extension and switches its devices. Repeating the
 // request applies the switches to Asterisk again.
 func (s *Server) updateExtension(w http.ResponseWriter, r *http.Request) {
@@ -149,6 +162,12 @@ func (s *Server) updateExtension(w http.ResponseWriter, r *http.Request) {
 		if err := s.applyDevices(r.Context(), tenant, extensionID); err != nil {
 			s.log.Warn("apply extension devices failed", zap.String("extension_id", extensionID), zap.Error(err))
 			s.markProvisioningError(r.Context(), tenant.ID, extensionID)
+			// The softphone is off in EchoPBX whatever Asterisk holds.
+			if input.SoftphoneEnabled != nil && !*input.SoftphoneEnabled {
+				if err := s.closeSoftphones(r.Context(), tenant.ID, extensionID); err != nil {
+					s.log.Warn("close softphone connections failed", zap.Error(err))
+				}
+			}
 			http.Error(w, "the change was saved but Asterisk could not be updated; try again", http.StatusBadGateway)
 			return
 		}
@@ -156,16 +175,18 @@ func (s *Server) updateExtension(w http.ResponseWriter, r *http.Request) {
 			extension.ProvisioningState = "active"
 		}
 	}
+	// Asterisk no longer holds a password that was given out.
+	if input.ExternalSIP != nil && !*input.ExternalSIP {
+		if err := s.extensions.RecordExternalIssue(r.Context(), tenant.ID, extensionID, ""); err != nil {
+			s.log.Warn("forget SIP password holder failed", zap.Error(err))
+		}
+	}
 	// Phones already connected through the gateway do not outlive the softphone.
 	if input.SoftphoneEnabled != nil && !*input.SoftphoneEnabled {
-		users, err := s.extensions.AssignedUsers(r.Context(), tenant.ID, extensionID)
-		if err != nil {
+		if err := s.closeSoftphones(r.Context(), tenant.ID, extensionID); err != nil {
 			s.log.Warn("load extension users failed", zap.Error(err))
 			http.Error(w, "the softphone is off but its connections could not be closed; try again", http.StatusInternalServerError)
 			return
-		}
-		for _, userID := range users {
-			s.sipSockets.closeUser(userID)
 		}
 	}
 	writeJSON(w, extension)
@@ -268,6 +289,13 @@ func (s *Server) newSIPAccount(w http.ResponseWriter, r *http.Request) {
 		s.log.Warn("publish external SIP account failed", zap.String("extension_id", extensionID), zap.Error(err))
 		s.markProvisioningError(r.Context(), tc.Tenant.ID, extensionID)
 		http.Error(w, "Asterisk could not be updated, so there is no new password; try again", http.StatusBadGateway)
+		return
+	}
+	// Recorded only now: until Asterisk took the new password, the earlier one
+	// and its holder stood. An unrecorded password is never shown.
+	if err := s.extensions.RecordExternalIssue(r.Context(), tc.Tenant.ID, extensionID, userID); err != nil {
+		s.log.Warn("record SIP password holder failed", zap.Error(err))
+		http.Error(w, "unable to create the SIP account", http.StatusInternalServerError)
 		return
 	}
 	w.Header().Set("Cache-Control", "no-store, private")

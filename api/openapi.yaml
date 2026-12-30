@@ -287,7 +287,7 @@ paths:
   /v1/extensions/{extensionID}:
     patch:
       summary: Rename an extension or switch its devices
-      description: Extension objects carry softphoneEnabled and externalSipEnabled. Repeating the request applies the switches to Asterisk again.
+      description: Extension objects carry softphoneEnabled and externalSipEnabled. Repeating the request applies the switches to Asterisk again. Switching the softphone off closes its connections, also when the response is 502.
       security: [{ bearerAuth: [] }, { sessionCookie: [] }]
       parameters:
         - { name: extensionID, in: path, required: true, schema: { type: string, format: uuid } }
@@ -312,7 +312,7 @@ paths:
   /v1/extensions/{extensionID}/sip-account:
     post:
       summary: Generate a new password for the external SIP account
-      description: For extensions.manage, or a user assigned to the extension with calls.register_extension and calls.make_call. The password is returned only by this response.
+      description: For extensions.manage, or a user assigned to the extension with calls.register_extension and calls.make_call. The password is returned only by this response. EchoPBX records who was given it, and replaces it when that user loses access.
       security: [{ bearerAuth: [] }, { sessionCookie: [] }]
       parameters:
         - { name: extensionID, in: path, required: true, schema: { type: string, format: uuid } }

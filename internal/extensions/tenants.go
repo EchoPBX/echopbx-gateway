@@ -206,8 +206,10 @@ func (r *Repository) SetPlatformAdmin(ctx context.Context, userID string, admin 
 		return err
 	}
 	defer tx.Rollback()
+	demoting := false
 	if !admin {
 		count, isAdmin, err := lockPlatformAdmins(ctx, tx, userID)
+		demoting = isAdmin
 		if err != nil {
 			return err
 		}
@@ -222,10 +224,8 @@ func (r *Repository) SetPlatformAdmin(ctx context.Context, userID string, admin 
 	if err = requireRow(result); err != nil {
 		return err
 	}
-	if !admin {
-		// Where their own role lacks a phone permission, they had it as an admin.
-		if err = r.membersLosingPhones(ctx, tx, `SELECT user_id::text,tenant_id::text FROM tenant_memberships m WHERE user_id=$1::uuid AND role NOT IN ('owner','admin')
-			AND (SELECT count(*) FROM role_permissions p WHERE p.tenant_id=m.tenant_id AND p.role_name=m.role AND p.permission=ANY($2))<cardinality($2::text[]) ORDER BY tenant_id`, userID, pq.Array(phonePermissions)); err != nil {
+	if demoting {
+		if err = r.revokeDemoted(ctx, tx, userID); err != nil {
 			return err
 		}
 	}
