@@ -71,3 +71,16 @@ func TestLinkNumbersCannotBeRoutes(t *testing.T) {
 	}
 	w.want(400, w.bob, "PUT", "/v1/dialplan/echopbx-t002-internal/*1*101", w.b, `{"steps":[{"kind":"hangup"}]}`)
 }
+
+// With tenant contexts off, a tenant after the first still has an internal
+// context of its own, and its reserved patterns are refused there too.
+func TestReservedPatternsRefusedWithTenantContextsOff(t *testing.T) {
+	w := newContextWorld(t)
+	w.srv.cfg.AsteriskRealtime.TenantContexts = false
+	for _, ext := range []string{"_*X.", "_0X.", "_X."} {
+		w.want(409, w.bob, "PUT", "/v1/dialplan/echopbx-t002-internal/"+ext, w.b, `{"steps":[{"kind":"hangup"}]}`)
+	}
+	if w.routes() != "" {
+		t.Errorf("a reserved pattern was saved:\n%s", w.routes())
+	}
+}

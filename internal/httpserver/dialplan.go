@@ -369,7 +369,7 @@ const outsidePatternMessage = "this pattern is reserved: EchoPBX generates outsi
 // outsidePatternReserved reports whether a route is one of the patterns that
 // EchoPBX generates in the tenant's phone context.
 func (s *Server) outsidePatternReserved(tenant extensions.Tenant, contextName, extension string) bool {
-	return contextName == s.phoneContext(tenant) && dialplan.ReservedExtension(extension)
+	return contextName == s.linePhoneContext(tenant) && dialplan.ReservedExtension(extension)
 }
 
 // contextAvailable answers 404 for a context another tenant has.
