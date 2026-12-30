@@ -219,6 +219,7 @@ func (s *Server) routes() {
 		_ = json.NewEncoder(w).Encode(items)
 	}))
 	s.r.Post("/v1/extensions", s.auth(s.createExtension))
+	s.r.Put("/v1/extensions/{extensionID}", s.auth(s.renameExtension))
 	s.r.Post("/v1/extensions/{extensionID}/provision", s.auth(s.provisionExtension))
 	s.r.Delete("/v1/extensions/{extensionID}", s.auth(s.deleteExtension))
 	s.r.Get("/v1/dialplan", s.auth(s.listDialplan))

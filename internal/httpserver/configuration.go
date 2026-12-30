@@ -90,6 +90,45 @@ func (s *Server) createExtension(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewEncoder(w).Encode(extension)
 }
 
+func (s *Server) renameExtension(w http.ResponseWriter, r *http.Request) {
+	if s.extensions == nil {
+		http.Error(w, "extension service unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	if !s.requireAdmin(w, r) || !s.requireConfigOrigin(w, r, false) {
+		return
+	}
+	extensionID := chi.URLParam(r, "extensionID")
+	if !uuidPattern.MatchString(extensionID) {
+		http.Error(w, "invalid extension id", http.StatusBadRequest)
+		return
+	}
+	var input struct {
+		Name string `json:"name"`
+	}
+	if err := decodeJSON(w, r, &input); err != nil {
+		http.Error(w, "invalid extension request", http.StatusBadRequest)
+		return
+	}
+	input.Name = strings.TrimSpace(input.Name)
+	if input.Name == "" || len(input.Name) > 100 {
+		http.Error(w, "name must be 1–100 characters", http.StatusBadRequest)
+		return
+	}
+	extension, err := s.extensions.RenameExtension(r.Context(), extensionID, input.Name)
+	if errors.Is(err, sql.ErrNoRows) {
+		http.NotFound(w, r)
+		return
+	}
+	if err != nil {
+		s.log.Warn("rename extension failed", zap.Error(err))
+		http.Error(w, "unable to rename extension", http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(extension)
+}
+
 func (s *Server) provisionExtension(w http.ResponseWriter, r *http.Request) {
 	if s.extensions == nil {
 		http.Error(w, "extension service unavailable", http.StatusServiceUnavailable)
@@ -150,13 +189,13 @@ func (s *Server) deleteExtension(w http.ResponseWriter, r *http.Request) {
 	if s.realtimeProjector != nil {
 		if err := s.realtimeProjector.RemoveEndpoint(r.Context(), endpointID); err != nil {
 			s.log.Warn("remove Asterisk endpoint failed", zap.String("endpoint_id", endpointID), zap.Error(err))
-			http.Error(w, "unable to remove the extension from Asterisk", http.StatusBadGateway)
+			http.Error(w, "unable to remove the extension from Asterisk", http.StatusInternalServerError)
 			return
 		}
 	}
 	if err := s.retireExtensionRoute(r.Context(), number, endpointID); err != nil && !missingDialplanTable(err) {
 		s.log.Warn("remove extension dialplan failed", zap.String("extension", number), zap.Error(err))
-		http.Error(w, "unable to remove the extension route", http.StatusBadGateway)
+		http.Error(w, "unable to remove the extension route", http.StatusInternalServerError)
 		return
 	}
 	deleted, err := s.extensions.DeleteExtension(r.Context(), extensionID)

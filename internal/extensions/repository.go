@@ -336,6 +336,12 @@ func (r *Repository) ExtensionEndpointID(ctx context.Context, extensionID string
 	return endpointID, err
 }
 
+func (r *Repository) RenameExtension(ctx context.Context, extensionID, name string) (Extension, error) {
+	var e Extension
+	err := r.db.QueryRowContext(ctx, `UPDATE extensions SET display_name=$2, updated_at=now() WHERE id=$1::uuid AND enabled=TRUE RETURNING id::text, extension, display_name, provisioning_state`, extensionID, name).Scan(&e.ID, &e.Number, &e.Name, &e.ProvisioningState)
+	return e, err
+}
+
 func (r *Repository) DeleteExtension(ctx context.Context, extensionID string) (bool, error) {
 	result, err := r.db.ExecContext(ctx, `DELETE FROM extensions WHERE id=$1::uuid`, extensionID)
 	if err != nil {
