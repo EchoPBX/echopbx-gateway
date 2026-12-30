@@ -55,6 +55,7 @@ type Server struct {
 		ReplaceDialplan(context.Context, string, string, []asteriskrealtime.DialplanPriority) error
 		DeleteDialplan(context.Context, string, string) error
 		ReplaceGenerated(context.Context, string, string, []dialplan.Application) error
+		ReplaceLinks(context.Context, string, map[string][]dialplan.Application) error
 		SyncContexts(context.Context, []string) error
 		DeleteTenantDialplan(context.Context, int) error
 		HasLineAccount(context.Context, string, string, string) (bool, error)
@@ -112,6 +113,7 @@ func (s *Server) SetRealtimeProjector(projector interface {
 	ReplaceDialplan(context.Context, string, string, []asteriskrealtime.DialplanPriority) error
 	DeleteDialplan(context.Context, string, string) error
 	ReplaceGenerated(context.Context, string, string, []dialplan.Application) error
+	ReplaceLinks(context.Context, string, map[string][]dialplan.Application) error
 	SyncContexts(context.Context, []string) error
 	DeleteTenantDialplan(context.Context, int) error
 	HasLineAccount(context.Context, string, string, string) (bool, error)

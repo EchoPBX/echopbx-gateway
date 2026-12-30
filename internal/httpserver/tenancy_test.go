@@ -56,6 +56,11 @@ func (f *fakeProjector) DeleteDialplan(_ context.Context, c, e string) error {
 	return nil
 }
 
+func (f *fakeProjector) ReplaceLinks(_ context.Context, c string, routes map[string][]dialplan.Application) error {
+	f.writes = append(f.writes, "links "+c)
+	return nil
+}
+
 func (f *fakeProjector) ReplaceGenerated(_ context.Context, c, e string, _ []dialplan.Application) error {
 	f.writes = append(f.writes, "generate "+c+" "+e)
 	return nil
