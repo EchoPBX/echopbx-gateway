@@ -22,6 +22,11 @@ var tenantContextPattern = regexp.MustCompile(`^echopbx-t[0-9]{3}-`)
 // Asterisk has one namespace: every tenant but the first is confined to
 // echopbx-t<NNN>-, and tenant 1 stays out of those.
 func DialplanContextNameAllowed(tenantNumber int, name string) bool {
+	// Inbound contexts hold the copies of destination routes that EchoPBX writes
+	// for lines; no tenant owns one by name.
+	if dialplan.IsInboundContext(name) {
+		return false
+	}
 	if tenantNumber == 1 {
 		return !tenantContextPattern.MatchString(name)
 	}

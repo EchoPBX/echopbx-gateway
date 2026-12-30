@@ -59,6 +59,10 @@ func (s *Server) getDialplanRoute(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	if s.outsidePatternReserved(requestTenant(r).Tenant, contextName, extension) {
+		http.Error(w, outsidePatternMessage, http.StatusConflict)
+		return
+	}
 	if s.extensions == nil {
 		http.Error(w, "dialplan storage is unavailable", http.StatusServiceUnavailable)
 		return
@@ -178,6 +182,10 @@ func (s *Server) saveDialplanRoute(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid dialplan route", http.StatusBadRequest)
 		return
 	}
+	if s.outsidePatternReserved(requestTenant(r).Tenant, contextName, extension) {
+		http.Error(w, outsidePatternMessage, http.StatusConflict)
+		return
+	}
 	route := dialplan.Route{Context: contextName, Extension: extension, Name: strings.TrimSpace(body.Name), Steps: body.Steps}
 	if err := dialplan.Validate(route, nil); err != nil {
 		s.writeDialplanError(w, err)
@@ -289,6 +297,10 @@ func (s *Server) deleteDialplanRoute(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	if s.outsidePatternReserved(requestTenant(r).Tenant, contextName, extension) {
+		http.Error(w, outsidePatternMessage, http.StatusConflict)
+		return
+	}
 	if s.extensions == nil {
 		http.Error(w, "dialplan storage is unavailable", http.StatusServiceUnavailable)
 		return
@@ -322,6 +334,15 @@ func (s *Server) deleteDialplanRoute(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
+}
+
+// outsidePatternMessage explains a refused change to a generated pattern.
+const outsidePatternMessage = "this pattern is reserved for outside calls, which EchoPBX generates for the tenant's lines"
+
+// outsidePatternReserved reports whether a route is one of the patterns that
+// EchoPBX generates in the tenant's phone context.
+func (s *Server) outsidePatternReserved(tenant extensions.Tenant, contextName, extension string) bool {
+	return contextName == s.phoneContext(tenant) && dialplan.ReservedExtension(extension)
 }
 
 // contextAvailable answers 404 for a context another tenant has.
@@ -439,6 +460,10 @@ func (s *Server) asteriskGroups(ctx context.Context) ([]asteriskGroup, string, e
 	for _, rule := range rules {
 		// Only tenant 1 reads these groups; other tenants' contexts are not its own.
 		if !extensions.DialplanContextNameAllowed(1, rule.Context) {
+			continue
+		}
+		// The outside-call patterns are generated for the lines, not routes of the tenant.
+		if rule.Context == s.cfg.AsteriskRealtime.PJSIPContext && dialplan.ReservedExtension(rule.Extension) {
 			continue
 		}
 		key := rule.Context + "\x00" + rule.Extension
