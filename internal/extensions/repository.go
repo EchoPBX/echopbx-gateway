@@ -331,6 +331,12 @@ func (r *Repository) DeleteExtension(ctx context.Context, tenantID, extensionID 
 	return n == 1, err
 }
 
+func (r *Repository) ProvisioningState(ctx context.Context, tenantID, extensionID string) (string, error) {
+	var state string
+	err := r.db.QueryRowContext(ctx, `SELECT provisioning_state FROM extensions WHERE tenant_id=$1::uuid AND id=$2::uuid`, tenantID, extensionID).Scan(&state)
+	return state, err
+}
+
 func (r *Repository) SetProvisioningState(ctx context.Context, tenantID, extensionID, state string) error {
 	_, err := r.db.ExecContext(ctx, `UPDATE extensions SET provisioning_state=$3,updated_at=now() WHERE tenant_id=$1::uuid AND id=$2::uuid`, tenantID, extensionID, state)
 	return err

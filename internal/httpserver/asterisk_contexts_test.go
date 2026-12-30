@@ -254,3 +254,65 @@ func TestStartupSyncDeclaresEveryContext(t *testing.T) {
 		t.Errorf("flag off: %v, %d reloads", err, w.reload.calls)
 	}
 }
+
+// publishThenTurnOff leaves tenant 2 with a provisioned extension and a route in
+// Asterisk, then turns tenant contexts off.
+func publishThenTurnOff(w *contextWorld) string {
+	w.t.Helper()
+	id, state := w.create(w.bob, w.b, "2001")
+	if state != "active" {
+		w.t.Fatalf("state %s", state)
+	}
+	w.want(200, w.bob, "PUT", "/v1/dialplan/echopbx-t002-menu/9", w.b, `{"steps":[{"kind":"dial","endpointId":"echopbx_t002_2001"},{"kind":"hangup"}]}`)
+	w.want(200, w.bob, "PUT", "/v1/dialplan/echopbx-t002-menu/8", w.b, `{"steps":[{"kind":"hangup"}]}`)
+	w.srv.cfg.AsteriskRealtime.TenantContexts = false
+	return id
+}
+
+func (w *contextWorld) sipObjects() string {
+	w.t.Helper()
+	return w.asterisk(`SELECT concat((SELECT count(*) FROM ps_endpoints),(SELECT count(*) FROM ps_auths),(SELECT count(*) FROM ps_aors))`)
+}
+
+func TestDeletingAfterTheFlagIsTurnedOffStillRemovesFromAsterisk(t *testing.T) {
+	w := newContextWorld(t)
+	id := publishThenTurnOff(w)
+	declared, reloads := w.declared(), w.reload.calls
+
+	w.want(204, w.bob, "DELETE", "/v1/dialplan/echopbx-t002-menu/8", w.b, "")
+	if strings.Contains(w.routes(), "echopbx-t002-menu 8 ") {
+		t.Errorf("a deleted route is still live:\n%s", w.routes())
+	}
+	w.want(204, w.bob, "DELETE", "/v1/extensions/"+id, w.b, "")
+	if got := w.sipObjects(); got != "000" {
+		t.Errorf("a deleted extension can still register: %s", got)
+	}
+	if w.routes() != "" {
+		t.Errorf("routes left:\n%s", w.routes())
+	}
+	if got := w.value(`SELECT count(*)::text FROM dialplan_routes WHERE context='echopbx-t002-internal'`); got != "0" {
+		t.Error("the phone route was kept, so a new 2001 would inherit it")
+	}
+	if w.declared() != declared || w.reload.calls != reloads {
+		t.Errorf("flag off touched the contexts: %s, %d reloads", w.declared(), w.reload.calls)
+	}
+}
+
+func TestDeletingATenantWithTheFlagOffLeavesNoRoutes(t *testing.T) {
+	w := newContextWorld(t)
+	admin := w.person("root@example.test", "", "")
+	w.exec(`UPDATE users SET platform_admin=TRUE WHERE id=$1`, admin.id)
+	id := publishThenTurnOff(w)
+	w.want(204, w.bob, "DELETE", "/v1/extensions/"+id, w.b, "")
+	w.want(204, admin, "DELETE", "/v1/platform/tenants/"+w.b, "", "")
+	if w.routes() != "" {
+		t.Errorf("routes left:\n%s", w.routes())
+	}
+	if _, err := w.rt.Migrator.Exec(`INSERT INTO extensions(context,exten,priority,app,appdata) VALUES('echopbx-t002-old','1',1,'Hangup','')`); err != nil {
+		t.Fatal(err)
+	}
+	w.want(201, admin, "POST", "/v1/platform/tenants", "", `{"name":"Gamma"}`)
+	if w.routes() != "" {
+		t.Errorf("the next tenant 2 inherits:\n%s", w.routes())
+	}
+}

@@ -5,7 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 
+	"github.com/EchoPBX/echopbx-gateway/internal/asteriskrealtime"
 	"github.com/EchoPBX/echopbx-gateway/internal/dialplan"
 	"github.com/EchoPBX/echopbx-gateway/internal/extensions"
 	"go.uber.org/zap"
@@ -33,9 +35,39 @@ func (s *Server) phoneContext(tenant extensions.Tenant) string {
 	case tenant.Number == 1:
 		return s.cfg.AsteriskRealtime.PJSIPContext
 	case s.inAsterisk(tenant):
-		return fmt.Sprintf("echopbx-t%03d-internal", tenant.Number)
+		return tenantContextPrefix(tenant.Number) + "internal"
 	}
 	return ""
+}
+
+// tenantContextPrefix starts the name of every context of a tenant after the first.
+func tenantContextPrefix(number int) string { return fmt.Sprintf("echopbx-t%03d-", number) }
+
+// hasRealtimeRules reports whether Asterisk still has a matching route. Turning
+// tenant contexts off leaves what was published, so deletions have to look. A
+// failed read is logged and counts as nothing, so that an installation which
+// never turned them on does not depend on Realtime for other tenants.
+func (s *Server) hasRealtimeRules(ctx context.Context, match func(asteriskrealtime.DialplanRule) bool) bool {
+	rules, err := s.realtimeProjector.ListDialplan(ctx)
+	if err != nil {
+		s.log.Warn("look for leftover Asterisk routes failed", zap.Error(err))
+		return false
+	}
+	return slices.ContainsFunc(rules, match)
+}
+
+// clearTenantRoutes removes the Realtime routes of a tenant after the first,
+// whether or not tenant contexts are on: tenant numbers are reused.
+func (s *Server) clearTenantRoutes(ctx context.Context, number int) error {
+	if s.realtimeProjector == nil || number < 2 {
+		return nil
+	}
+	if !s.cfg.AsteriskRealtime.TenantContexts && !s.hasRealtimeRules(ctx, func(rule asteriskrealtime.DialplanRule) bool {
+		return strings.HasPrefix(rule.Context, tenantContextPrefix(number))
+	}) {
+		return nil
+	}
+	return s.realtimeProjector.DeleteTenantDialplan(ctx, number)
 }
 
 // declaresContexts reports whether EchoPBX writes ast_config.

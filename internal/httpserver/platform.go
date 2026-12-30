@@ -62,14 +62,11 @@ func (s *Server) createTenant(w http.ResponseWriter, r *http.Request) {
 		s.writePlatformError(w, r, err)
 		return
 	}
-	if s.declaresContexts() {
-		// Numbers are reused. Clear what a deletion made with tenant contexts off
-		// may have left.
-		if err := s.realtimeProjector.DeleteTenantDialplan(r.Context(), tenant.Number); err != nil {
-			s.log.Warn("clear leftover Asterisk routes failed", zap.Int("tenant", tenant.Number), zap.Error(err))
-		}
-		s.trySyncContexts(r.Context(), "create tenant")
+	// Numbers are reused. Clear what an earlier deletion may have left.
+	if err := s.clearTenantRoutes(r.Context(), tenant.Number); err != nil {
+		s.log.Warn("clear leftover Asterisk routes failed", zap.Int("tenant", tenant.Number), zap.Error(err))
 	}
+	s.trySyncContexts(r.Context(), "create tenant")
 	writeJSONStatus(w, http.StatusCreated, tenant)
 }
 
@@ -97,10 +94,7 @@ func (s *Server) deleteTenant(w http.ResponseWriter, r *http.Request) {
 	defer s.asteriskMu.Unlock()
 	var cleanupFailed bool
 	err := s.extensions.DeleteTenant(r.Context(), chi.URLParam(r, "tenantID"), func(number int) error {
-		if !s.declaresContexts() {
-			return nil
-		}
-		err := s.realtimeProjector.DeleteTenantDialplan(r.Context(), number)
+		err := s.clearTenantRoutes(r.Context(), number)
 		cleanupFailed = err != nil
 		return err
 	})

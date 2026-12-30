@@ -75,8 +75,9 @@ change. Configure Asterisk first:
 
 Extensions of tenants 2+ that are pending need "Retry provisioning" once; that
 also publishes the tenant's stored routes. Turning the flag off again does not
-remove anything from Asterisk: delete the other tenants' extensions and routes
-while it is still on.
+remove anything from Asterisk: the other tenants' phones keep registering and
+calling until their extensions are deleted. Deleting an extension, route or
+tenant still removes it from Asterisk. Context lines in `ast_config` stay.
 
 ## Keycloak sign-in
 

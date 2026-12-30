@@ -303,7 +303,9 @@ func (s *Server) deleteDialplanRoute(w http.ResponseWriter, r *http.Request) {
 		s.writeDialplanError(w, err)
 		return
 	}
-	if s.realtimeProjector != nil && s.inAsterisk(tenant) {
+	if s.realtimeProjector != nil && (s.inAsterisk(tenant) || s.hasRealtimeRules(r.Context(), func(rule asteriskrealtime.DialplanRule) bool {
+		return rule.Context == contextName && rule.Extension == extension
+	})) {
 		if err := s.realtimeProjector.DeleteDialplan(r.Context(), contextName, extension); err != nil {
 			s.log.Warn("delete Asterisk dialplan route failed", zap.Error(err))
 			http.Error(w, "unable to remove the route from Asterisk", http.StatusBadGateway)
@@ -537,10 +539,14 @@ func (s *Server) restoreDialplanRoute(ctx context.Context, tenant extensions.Ten
 	}
 }
 
-func (s *Server) retireExtensionRoute(ctx context.Context, tenant extensions.Tenant, number, endpointID string) error {
-	// Each tenant's phone route is in its own context; a tenant that is not in
+func (s *Server) retireExtensionRoute(ctx context.Context, tenant extensions.Tenant, number, endpointID string, published bool) error {
+	// Each tenant's phone route is in its own context; a tenant that was never in
 	// Asterisk has none.
-	if phone := s.phoneContext(tenant); phone != "" {
+	phone := s.phoneContext(tenant)
+	if phone == "" && published {
+		phone = tenantContextPrefix(tenant.Number) + "internal"
+	}
+	if phone != "" {
 		if s.realtimeProjector != nil && dialplan.ValidContext(phone) && dialplan.ValidExtension(number) {
 			if err := s.realtimeProjector.DeleteDialplan(ctx, phone, number); err != nil {
 				return err
@@ -569,10 +575,18 @@ func (s *Server) retireExtensionRoute(ctx context.Context, tenant extensions.Ten
 		if err != nil {
 			return err
 		}
-		if s.realtimeProjector != nil && s.inAsterisk(tenant) {
-			if err := s.publishDialplan(ctx, saved); err != nil {
-				return err
-			}
+		if s.realtimeProjector == nil || !published {
+			continue
+		}
+		if s.inAsterisk(tenant) {
+			err = s.publishDialplan(ctx, saved)
+		} else {
+			// Nothing is published with tenant contexts off, and removing the
+			// endpoint left this route with a gap.
+			err = s.realtimeProjector.DeleteDialplan(ctx, saved.Context, saved.Extension)
+		}
+		if err != nil {
+			return err
 		}
 	}
 	return nil

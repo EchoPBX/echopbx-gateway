@@ -206,14 +206,23 @@ func (s *Server) deleteExtension(w http.ResponseWriter, r *http.Request) {
 	}
 	s.asteriskMu.Lock()
 	defer s.asteriskMu.Unlock()
-	if s.realtimeProjector != nil && s.inAsterisk(tenant) {
+	state, err := s.extensions.ProvisioningState(r.Context(), tenant.ID, extensionID)
+	if err != nil {
+		s.log.Warn("load extension before delete failed", zap.Error(err))
+		http.Error(w, "unable to delete extension", http.StatusInternalServerError)
+		return
+	}
+	// Turning tenant contexts off leaves provisioned extensions in Asterisk, where
+	// their credentials would keep working after deletion.
+	published := s.inAsterisk(tenant) || state != "pending"
+	if s.realtimeProjector != nil && published {
 		if err := s.realtimeProjector.RemoveEndpoint(r.Context(), endpointID); err != nil {
 			s.log.Warn("remove Asterisk endpoint failed", zap.String("endpoint_id", endpointID), zap.Error(err))
 			http.Error(w, "unable to remove the extension from Asterisk", http.StatusInternalServerError)
 			return
 		}
 	}
-	if err := s.retireExtensionRoute(r.Context(), tenant, number, endpointID); err != nil && !missingDialplanTable(err) {
+	if err := s.retireExtensionRoute(r.Context(), tenant, number, endpointID, published); err != nil && !missingDialplanTable(err) {
 		s.log.Warn("remove extension dialplan failed", zap.String("extension", number), zap.Error(err))
 		http.Error(w, "unable to remove the extension route", http.StatusInternalServerError)
 		return
