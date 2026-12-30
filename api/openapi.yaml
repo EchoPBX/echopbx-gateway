@@ -286,8 +286,8 @@ paths:
         '503': { description: Credential encryption key is not configured }
   /v1/extensions/{extensionID}:
     patch:
-      summary: Rename an extension or switch its devices
-      description: Extension objects carry softphoneEnabled and externalSipEnabled. Repeating the request applies the switches to Asterisk again. Switching the softphone off closes its connections, also when the response is 502.
+      summary: Rename an extension or switch its devices and outside calls
+      description: Extension objects carry softphoneEnabled, externalSipEnabled and outsideCallsEnabled. Repeating the request applies the switches to Asterisk again. Switching the softphone off closes its connections, also when the response is 502.
       security: [{ bearerAuth: [] }, { sessionCookie: [] }]
       parameters:
         - { name: extensionID, in: path, required: true, schema: { type: string, format: uuid } }
@@ -302,6 +302,9 @@ paths:
                 name: { type: string, maxLength: 100 }
                 softphoneEnabled: { type: boolean }
                 externalSipEnabled: { type: boolean }
+                outsideCallsEnabled:
+                  type: boolean
+                  description: 'May dial 0 and a number through the tenant''s GXW4108 lines. Off by default.'
       responses:
         '200': { description: The updated extension }
         '400': { description: Invalid request }
@@ -349,7 +352,11 @@ paths:
   /v1/dialplan:
     get:
       summary: List EchoPBX-managed Asterisk Realtime dialplan rules
-      description: Returns only rows in the reserved echopbx-* contexts.
+      description: >-
+        Returns only rows in the reserved echopbx-* contexts. The inbound contexts
+        and outside-call patterns EchoPBX generates for lines are not listed. Saving
+        or deleting the _0, _X and _. patterns of the phone context is refused (409),
+        as is a goto on a route that a line rings.
       security: [{ bearerAuth: [] }, { sessionCookie: [] }]
       responses:
         '200': { description: EchoPBX Realtime dialplan rules }
@@ -357,14 +364,24 @@ paths:
         '503': { description: Asterisk Realtime database is not configured or unavailable }
   /v1/sip-trunks:
     get:
-      summary: List configured SIP trunks and domains
+      summary: List SIP trunks and GXW4108 lines
       security: [{ bearerAuth: [] }, { sessionCookie: [] }]
       responses:
-        '200': { description: SIP trunk configuration; secret values are never returned }
+        '200':
+          description: Trunks of the tenant; secret values are never returned
+          content:
+            application/json:
+              schema: { type: array, items: { $ref: '#/components/schemas/SIPTrunk' } }
         '403': { description: trunks.manage required }
     post:
-      summary: Create a generic or Twilio SIP trunk/domain
-      description: Credentials are encrypted at rest; the trunk remains pending until Asterisk Realtime projection is implemented.
+      summary: Add a generic or Twilio trunk, or a GXW4108 FXO line
+      description: >-
+        A generic or Twilio trunk needs sipDomain; its credentials are encrypted and
+        it stays pending, because it is never sent to Asterisk. A gxw4108 line takes
+        only name, provider and inboundNumber: EchoPBX creates its SIP user and
+        password. The line is published at once when ASTERISK_TENANT_CONTEXTS is on
+        (provisioningState active or error), and stays pending otherwise. Use
+        sip-account to get its password.
       security: [{ bearerAuth: [] }, { sessionCookie: [] }]
       requestBody:
         required: true
@@ -372,26 +389,38 @@ paths:
           application/json:
             schema:
               type: object
-              required: [name, sipDomain, authType]
+              required: [name]
               properties:
-                name: { type: string }
-                provider: { type: string, enum: [generic, twilio] }
+                name: { type: string, maxLength: 100 }
+                provider: { type: string, enum: [generic, twilio, gxw4108], default: generic }
+                inboundNumber:
+                  type: string
+                  pattern: '^[0-9]{1,20}$'
+                  description: 'gxw4108 only, required: a number with a route in the tenant''s phone context, without a goto step'
                 sipDomain: { type: string, example: example.sip.twilio.com }
                 outboundProxy: { type: string }
                 authType: { type: string, enum: [ip_acl, credentials] }
                 authUsername: { type: string }
                 password: { type: string, format: password, writeOnly: true }
       responses:
-        '201': { description: Created SIP trunk; secret never included in response }
-        '400': { description: Invalid trunk configuration }
-        '403': { description: trunks.manage or secure transport required }
+        '201':
+          description: Created; the secret is never included
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SIPTrunk' }
+        '400': { description: Invalid configuration, a field a line does not take, or an inbound number that cannot be rung }
+        '403': { description: trunks.manage, allowed origin and secure transport required }
+        '409': { description: Name already in use }
         '503': { description: Secret encryption or database is not configured }
   /v1/sip-trunks/{trunkID}:
     parameters:
       - { name: trunkID, in: path, required: true, schema: { type: string, format: uuid } }
     put:
-      summary: Update SIP trunk configuration
-      description: Leave password blank to preserve the existing encrypted credential; set authType to ip_acl to remove it.
+      summary: Update a trunk or a line
+      description: >-
+        For a gxw4108 line send name and inboundNumber, both required. For other
+        trunks leave password blank to keep the stored credential, or set authType to
+        ip_acl to remove it.
       security: [{ bearerAuth: [] }, { sessionCookie: [] }]
       requestBody:
         required: true
@@ -399,14 +428,58 @@ paths:
           application/json:
             schema: { type: object }
       responses:
-        '204': { description: SIP trunk updated }
+        '204': { description: Updated }
+        '400': { description: Invalid configuration }
         '404': { description: Trunk not found }
+        '409': { description: Name in use, or a change to or from gxw4108 }
+        '502': { description: Line saved, but Asterisk could not be updated; retry }
     delete:
-      summary: Delete SIP trunk configuration
+      summary: Delete a trunk or a line
+      description: A published line is removed from Asterisk first, also when ASTERISK_TENANT_CONTEXTS has been turned off since.
       security: [{ bearerAuth: [] }, { sessionCookie: [] }]
       responses:
-        '204': { description: Trunk removed }
+        '204': { description: Removed }
         '404': { description: Trunk not found }
+        '502': { description: Asterisk could not be updated; the line is kept in state error }
+  /v1/sip-trunks/{trunkID}/sip-account:
+    post:
+      summary: Generate a new password for a GXW4108 line
+      description: The password is returned only by this response. The earlier password stops working and the gateway's registration is dropped.
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      parameters:
+        - { name: trunkID, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '200':
+          description: The account to enter on the GXW4108
+          headers:
+            Cache-Control: { schema: { type: string }, example: 'no-store, private' }
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  server: { type: string }
+                  username: { type: string }
+                  password: { type: string }
+                  transport: { type: string, enum: [udp, tcp, tls] }
+        '403': { description: trunks.manage, allowed origin and secure transport required }
+        '404': { description: Not a line of this tenant }
+        '409': { description: ASTERISK_TENANT_CONTEXTS is off }
+        '502': { description: Asterisk could not be updated; no new password }
+        '503': { description: Realtime, encryption key or SIP address is not configured }
+  /v1/sip-trunks/{trunkID}/provision:
+    post:
+      summary: Publish a GXW4108 line again
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      parameters:
+        - { name: trunkID, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '204': { description: Published and marked active }
+        '403': { description: trunks.manage required }
+        '404': { description: Not a line of this tenant }
+        '409': { description: ASTERISK_TENANT_CONTEXTS is off }
+        '502': { description: Asterisk could not be updated; the line stays in state error }
+        '503': { description: Realtime database or encryption key is not configured }
   /v1/users/{userID}/extensions:
     get:
       summary: List one user's enabled extension assignments
@@ -581,6 +654,21 @@ paths:
         '404': { description: 'Unknown, used or expired' }
         '429': { description: Rate limit exceeded }
 components:
+  schemas:
+    SIPTrunk:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        name: { type: string }
+        provider: { type: string, enum: [generic, twilio, gxw4108] }
+        sipDomain: { type: string, description: Empty for a line }
+        outboundProxy: { type: string }
+        authType: { type: string, enum: [ip_acl, credentials] }
+        authUsername: { type: string, description: A line's SIP user }
+        hasCredentials: { type: boolean }
+        enabled: { type: boolean }
+        provisioningState: { type: string, enum: [pending, active, error] }
+        inboundNumber: { type: string, description: Lines only }
   securitySchemes:
     bearerAuth:
       type: http

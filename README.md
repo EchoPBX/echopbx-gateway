@@ -109,6 +109,33 @@ the extension and keeps both `calls` permissions. If Asterisk Realtime cannot be
 updated the request fails with 502, nothing is changed, and it can be repeated.
 Calls already in progress are not hung up.
 
+## GXW4108 lines and outside calls
+
+Apply `db/migrations/014_fxo_lines.sql` after 013, before starting this gateway.
+A line is one FXO port of a Grandstream GXW4108: a trunk with provider
+`gxw4108`, its own SIP user and password, one call at a time, belonging to one
+tenant. Generic and Twilio trunks are only saved; they are never sent to
+Asterisk.
+
+- Lines need `ASTERISK_TENANT_CONTEXTS=true`, also for tenant 1, and
+  `ASTERISK_SIP_ADDRESS` to show a password. The gateway registers over
+  `ASTERISK_SIP_TRANSPORT`. Without the flag a new line stays pending.
+- Incoming calls ring the line's inbound number, a copy of that number's route
+  in `echopbx-tNNN-inbound`. That context never dials out. The route may not use
+  `goto`.
+- Outside calls are off by default and switched on per extension. Dial `0`
+  before the number; emergency numbers need it too (`0112`). Only digits are
+  dialled, and numbers starting `99` after the prefix are refused, because the
+  GXW4108 uses that to choose a port. The tenant's lines are tried in name order.
+  Transferring a call to an outside number is refused.
+- `ps_endpoints` also needs `identify_by`, `allow_transfer`, `allow_subscribe`,
+  `trust_id_inbound` and `dtmf_mode`.
+- A change that cannot be written to Asterisk leaves the tenant's published lines
+  in state `error`. Repeat the change, then retry each line with
+  `POST /v1/sip-trunks/{id}/provision`.
+
+The generated dialplan has not yet been run on an Asterisk or a GXW4108.
+
 ## Keycloak sign-in
 
 The console uses a server-side OIDC authorization-code flow with PKCE S256. The
