@@ -109,6 +109,8 @@ Config:  ` + cfgPath + `
 	ctx, cancel := context.WithCancel(context.Background())
 	go ariClient.Run(ctx)
 	go dbProbe.Run(ctx)
+	// Aside, so that Asterisk Realtime being down neither delays nor fails startup.
+	go srv.ResyncLines(ctx, 5*time.Second)
 
 	// Hot reload con SIGHUP
 	reloader.OnSIGHUP(func() {

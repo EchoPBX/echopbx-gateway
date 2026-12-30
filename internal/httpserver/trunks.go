@@ -205,7 +205,7 @@ func (s *Server) projectLine(ctx context.Context, tenant extensions.Tenant, line
 	}); err != nil {
 		return err
 	}
-	if err := s.syncTrunks(ctx, tenant); err != nil {
+	if _, err := s.writeTrunks(ctx, tenant, ""); err != nil {
 		return err
 	}
 	if err := s.syncContexts(ctx); err != nil {
@@ -583,22 +583,38 @@ func (s *Server) linePhoneContext(tenant extensions.Tenant) string {
 
 // syncTrunks brings the dialplan of a tenant's published lines in line with its
 // routes, extensions and outside-call switches. The caller holds asteriskMu. A
-// failure marks those lines as in error.
+// failure marks those lines as in error; success restores those it can.
 func (s *Server) syncTrunks(ctx context.Context, tenant extensions.Tenant) error {
 	return s.syncTrunksWithout(ctx, tenant, "")
 }
 
 // syncTrunksWithout does the same as though the line removedID were gone.
 func (s *Server) syncTrunksWithout(ctx context.Context, tenant extensions.Tenant, removedID string) error {
+	written, err := s.writeTrunks(ctx, tenant, removedID)
+	if err != nil {
+		return err
+	}
+	// The rows are written, so a line that cannot be restored is no failure.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), revocationTimeout)
+	defer cancel()
+	if err := s.restoreLines(ctx, tenant, written); err != nil {
+		s.log.Warn("restore lines failed", zap.Error(err))
+	}
+	return nil
+}
+
+// writeTrunks writes the dialplan of the published lines, without the line
+// removedID, and returns the lines it wrote.
+func (s *Server) writeTrunks(ctx context.Context, tenant extensions.Tenant, removedID string) ([]extensions.Line, error) {
 	if s.extensions == nil {
-		return nil
+		return nil, nil
 	}
 	// A client that goes away must not leave a removed permission in Asterisk.
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), revocationTimeout)
 	defer cancel()
 	lines, err := s.extensions.Lines(ctx, tenant.ID)
 	if err != nil {
-		return fmt.Errorf("list lines: %w", err)
+		return nil, fmt.Errorf("list lines: %w", err)
 	}
 	var published, kept []extensions.Line
 	for _, line := range lines {
@@ -612,15 +628,15 @@ func (s *Server) syncTrunksWithout(ctx context.Context, tenant extensions.Tenant
 		}
 	}
 	if len(published) == 0 {
-		return nil
+		return nil, nil
 	}
 	if err = s.publishLines(ctx, tenant, kept); err != nil {
 		for _, line := range published {
 			s.markLineError(ctx, tenant.ID, line.ID)
 		}
-		return fmt.Errorf("update the lines in Asterisk: %w", err)
+		return nil, fmt.Errorf("update the lines in Asterisk: %w", err)
 	}
-	return nil
+	return kept, nil
 }
 
 func (s *Server) publishLines(ctx context.Context, tenant extensions.Tenant, lines []extensions.Line) error {

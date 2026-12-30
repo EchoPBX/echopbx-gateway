@@ -665,3 +665,7 @@ func TestSoftphoneProxyNeedsAnExtensionInTheTenant(t *testing.T) {
 	connect(w.a, http.StatusBadGateway)
 	connect(w.b, http.StatusForbidden)
 }
+
+func (f *fakeProjector) HasLineAccount(context.Context, string, string, string) (bool, error) {
+	return false, nil
+}

@@ -324,6 +324,18 @@ func (p *Projector) ProvisionEndpoint(ctx context.Context, endpoint Endpoint) er
 	return tx.Commit()
 }
 
+// HasLineAccount reports whether Asterisk holds a line's endpoint, AOR and
+// password as EchoPBX would provision them.
+func (p *Projector) HasLineAccount(ctx context.Context, id, password, contextName string) (bool, error) {
+	if !p.Ready() {
+		return false, sql.ErrConnDone
+	}
+	var found bool
+	err := p.db.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM ps_endpoints e JOIN ps_auths a ON a.id=e.id JOIN ps_aors o ON o.id=e.id
+		WHERE e.id=$1 AND e.context=$2 AND e.set_var='ECHOPBX_MANAGED=yes' AND a.password=$3)`, id, contextName, password).Scan(&found)
+	return found, err
+}
+
 // ReplaceGenerated writes the rows of a generated target: a line's inbound
 // context or the outbound pattern. Rows must be exactly what the dialplan
 // generators produce (dialplan.VerifyGenerated). A nil list removes the target's

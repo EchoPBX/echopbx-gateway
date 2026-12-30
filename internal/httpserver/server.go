@@ -57,6 +57,7 @@ type Server struct {
 		ReplaceGenerated(context.Context, string, string, []dialplan.Application) error
 		SyncContexts(context.Context, []string) error
 		DeleteTenantDialplan(context.Context, int) error
+		HasLineAccount(context.Context, string, string, string) (bool, error)
 	}
 	dialplanReloader interface{ ReloadDialplan(context.Context) error }
 	// asteriskMu serialises configuration changes that reach Asterisk, so a
@@ -113,6 +114,7 @@ func (s *Server) SetRealtimeProjector(projector interface {
 	ReplaceGenerated(context.Context, string, string, []dialplan.Application) error
 	SyncContexts(context.Context, []string) error
 	DeleteTenantDialplan(context.Context, int) error
+	HasLineAccount(context.Context, string, string, string) (bool, error)
 }) {
 	s.realtimeProjector = projector
 }

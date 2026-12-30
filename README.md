@@ -131,8 +131,11 @@ Asterisk.
 - `ps_endpoints` also needs `identify_by`, `allow_transfer`, `allow_subscribe`,
   `trust_id_inbound` and `dtmf_mode`.
 - A change that cannot be written to Asterisk leaves the tenant's published lines
-  in state `error`. Repeat the change, then retry each line with
+  in state `error`. The next change that is written restores each line whose SIP
+  account Asterisk still has; retry any other with
   `POST /v1/sip-trunks/{id}/provision`.
+- At startup the gateway rewrites every tenant's line dialplans, retrying while
+  Asterisk Realtime is unavailable.
 
 The generated dialplan has not yet been run on an Asterisk or a GXW4108.
 
