@@ -113,12 +113,14 @@ func OutboundApps(lines, callers []string) ([]Application, error) {
 			return nil, invalid("not an extension endpoint")
 		}
 	}
-	// Priorities: the number, one check per caller, the refusal, two checks on
-	// the number, four rows per line, then Congestion and Hangup.
-	const perLine = 4
-	start := len(callers) + 3
+	// Priorities: the number, the transfer check, one check per caller, the
+	// refusal, two checks on the number, five rows per line, then the last
+	// release, Congestion and Hangup.
+	const perLine = 5
+	start := len(callers) + 4
 	firstLine := start + 2
-	hangup := firstLine + perLine*len(lines) + 1
+	release := firstLine + perLine*len(lines)
+	hangup := release + 2
 
 	var apps []Application
 	add := func(app, data string) {
@@ -128,6 +130,9 @@ func OutboundApps(lines, callers []string) ([]Application, error) {
 		add("GotoIf", fmt.Sprintf("$[%s]?%d", condition, priority))
 	}
 	add("Set", "ECHOPBX_N=${FILTER(0-9,${EXTEN:1})}")
+	// A blind transfer lets one phone send another's channel here, so it is
+	// refused whoever the channel belongs to.
+	jump("${LEN(${BLINDTRANSFER})} > 0", hangup)
 	// The channel's own endpoint is checked, not the caller ID, so a trunk call
 	// that is transferred here is refused.
 	for _, caller := range callers {
@@ -137,12 +142,17 @@ func OutboundApps(lines, callers []string) ([]Application, error) {
 	jump("${LEN(${ECHOPBX_N})} != ${LEN(${EXTEN:1})}", hangup)
 	// 99 is the gateway's prefix for choosing a port.
 	jump(`"${ECHOPBX_N:0:2}" = "99"`, hangup)
+	free := "GROUP(" + LineGroup + ")=none"
 	for i, line := range lines {
+		// Joining a group leaves the previous one, so a skipped line is released here.
 		add("Set", "GROUP("+LineGroup+")="+line)
 		jump("${GROUP_COUNT("+line+"@"+LineGroup+")} > 1", firstLine+perLine*(i+1))
 		add("Dial", "PJSIP/${ECHOPBX_N}@"+line+",60,i")
-		jump(`$["${DIALSTATUS}" != "CHANUNAVAIL"] & $["${DIALSTATUS}" != "CONGESTION"]`, hangup)
+		add("Set", free)
+		jump(`$["${DIALSTATUS}" != "CHANUNAVAIL"] & $["${DIALSTATUS}" != "CONGESTION"] & $["${DIALSTATUS}" != "BUSY"]`, hangup)
 	}
+	// Congestion waits for the caller to hang up.
+	add("Set", free)
 	add("Congestion", "")
 	add("Hangup", "")
 	return apps, nil

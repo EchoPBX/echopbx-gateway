@@ -69,21 +69,26 @@ func TestOutboundAppsExact(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	const unavailable = `$[$["${DIALSTATUS}" != "CHANUNAVAIL"] & $["${DIALSTATUS}" != "CONGESTION"]]?15`
+	const tryNext = `$[$["${DIALSTATUS}" != "CHANUNAVAIL"] & $["${DIALSTATUS}" != "CONGESTION"] & $["${DIALSTATUS}" != "BUSY"]]?19`
+	const release = "GROUP(echopbx-line)=none"
 	want := numbered(
 		[2]string{"Set", `ECHOPBX_N=${FILTER(0-9,${EXTEN:1})}`},
-		[2]string{"GotoIf", `$["${CHANNEL(endpoint)}" = "echopbx_2001"]?4`},
+		[2]string{"GotoIf", `$[${LEN(${BLINDTRANSFER})} > 0]?19`},
+		[2]string{"GotoIf", `$["${CHANNEL(endpoint)}" = "echopbx_2001"]?5`},
 		[2]string{"Hangup", ""},
-		[2]string{"GotoIf", `$[${LEN(${ECHOPBX_N})} != ${LEN(${EXTEN:1})}]?15`},
-		[2]string{"GotoIf", `$["${ECHOPBX_N:0:2}" = "99"]?15`},
+		[2]string{"GotoIf", `$[${LEN(${ECHOPBX_N})} != ${LEN(${EXTEN:1})}]?19`},
+		[2]string{"GotoIf", `$["${ECHOPBX_N:0:2}" = "99"]?19`},
 		[2]string{"Set", "GROUP(echopbx-line)=8000000001"},
-		[2]string{"GotoIf", `$[${GROUP_COUNT(8000000001@echopbx-line)} > 1]?10`},
+		[2]string{"GotoIf", `$[${GROUP_COUNT(8000000001@echopbx-line)} > 1]?12`},
 		[2]string{"Dial", `PJSIP/${ECHOPBX_N}@8000000001,60,i`},
-		[2]string{"GotoIf", unavailable},
+		[2]string{"Set", release},
+		[2]string{"GotoIf", tryNext},
 		[2]string{"Set", "GROUP(echopbx-line)=8000000002"},
-		[2]string{"GotoIf", `$[${GROUP_COUNT(8000000002@echopbx-line)} > 1]?14`},
+		[2]string{"GotoIf", `$[${GROUP_COUNT(8000000002@echopbx-line)} > 1]?17`},
 		[2]string{"Dial", `PJSIP/${ECHOPBX_N}@8000000002,60,i`},
-		[2]string{"GotoIf", unavailable},
+		[2]string{"Set", release},
+		[2]string{"GotoIf", tryNext},
+		[2]string{"Set", release},
 		[2]string{"Congestion", ""},
 		[2]string{"Hangup", ""},
 	)
@@ -98,10 +103,10 @@ func TestOutboundAppsSendsEveryCallerPastTheRefusal(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got[1].AppData != `$["${CHANNEL(endpoint)}" = "echopbx_2001"]?5` || got[2].AppData != `$["${CHANNEL(endpoint)}" = "echopbx_t002_2001_sip"]?5` {
-		t.Fatalf("callers: %#v", got[1:3])
+	if got[2].AppData != `$["${CHANNEL(endpoint)}" = "echopbx_2001"]?6` || got[3].AppData != `$["${CHANNEL(endpoint)}" = "echopbx_t002_2001_sip"]?6` {
+		t.Fatalf("callers: %#v", got[2:4])
 	}
-	if got[3].App != "Hangup" || got[4].App != "GotoIf" {
+	if got[4].App != "Hangup" || got[5].App != "GotoIf" {
 		t.Fatalf("refusal must sit between the allow-list and the dialling: %#v", got)
 	}
 }
