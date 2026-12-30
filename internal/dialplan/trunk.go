@@ -150,7 +150,9 @@ func OutboundApps(lines, callers []string) ([]Application, error) {
 		// Joining a group leaves the previous one, so a skipped line is released here.
 		add("Set", "GROUP("+LineGroup+")="+line)
 		jump("${GROUP_COUNT("+line+"@"+LineGroup+")} > 1", firstLine+perLine*(i+1))
-		add("Dial", "PJSIP/${ECHOPBX_N}@"+line+",60,i")
+		// Only the first row sets the number, and the checks follow it. Entered
+		// anywhere later, the pattern has no number and so no destination.
+		add("Dial", "${IF($[${LEN(${ECHOPBX_N})} > 0]?PJSIP/${ECHOPBX_N}@"+line+")},60,i")
 		add("Set", free)
 		jump(`$["${DIALSTATUS}" != "CHANUNAVAIL"] & $["${DIALSTATUS}" != "CONGESTION"] & $["${DIALSTATUS}" != "BUSY"]`, hangup)
 	}

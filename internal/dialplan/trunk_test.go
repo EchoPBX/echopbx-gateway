@@ -81,12 +81,12 @@ func TestOutboundAppsExact(t *testing.T) {
 		[2]string{"GotoIf", `$["${ECHOPBX_N:0:2}" = "99"]?19`},
 		[2]string{"Set", "GROUP(echopbx-line)=8000000001"},
 		[2]string{"GotoIf", `$[${GROUP_COUNT(8000000001@echopbx-line)} > 1]?12`},
-		[2]string{"Dial", `PJSIP/${ECHOPBX_N}@8000000001,60,i`},
+		[2]string{"Dial", `${IF($[${LEN(${ECHOPBX_N})} > 0]?PJSIP/${ECHOPBX_N}@8000000001)},60,i`},
 		[2]string{"Set", release},
 		[2]string{"GotoIf", tryNext},
 		[2]string{"Set", "GROUP(echopbx-line)=8000000002"},
 		[2]string{"GotoIf", `$[${GROUP_COUNT(8000000002@echopbx-line)} > 1]?17`},
-		[2]string{"Dial", `PJSIP/${ECHOPBX_N}@8000000002,60,i`},
+		[2]string{"Dial", `${IF($[${LEN(${ECHOPBX_N})} > 0]?PJSIP/${ECHOPBX_N}@8000000002)},60,i`},
 		[2]string{"Set", release},
 		[2]string{"GotoIf", tryNext},
 		[2]string{"Set", release},
@@ -97,6 +97,30 @@ func TestOutboundAppsExact(t *testing.T) {
 		t.Fatalf("got %#v", got)
 	}
 	assertStorable(t, got)
+}
+
+// Asterisk can enter these rows part-way: a route's goto may name a priority,
+// and a 0... route that runs out of steps carries on in the pattern at the next
+// one. Both skip the caller check, so no Dial may have a destination unless the
+// first row has set the number.
+func TestOutboundDialsNothingWhenEnteredPastTheFirstRow(t *testing.T) {
+	got, err := OutboundApps([]string{lineA, lineB}, []string{"echopbx_2001"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dials := 0
+	for _, app := range got {
+		if app.App != "Dial" {
+			continue
+		}
+		dials++
+		if !strings.HasPrefix(app.AppData, "${IF($[${LEN(${ECHOPBX_N})} > 0]?PJSIP/") {
+			t.Errorf("priority %d dials without the number being set: %s", app.Priority, app.AppData)
+		}
+	}
+	if dials != 2 {
+		t.Fatalf("%d Dial rows", dials)
+	}
 }
 
 func TestOutboundAppsSendsEveryCallerPastTheRefusal(t *testing.T) {
@@ -288,7 +312,7 @@ func TestVerifyGeneratedRefusesHandWrittenOrEditedRows(t *testing.T) {
 		{"outbound with a line removed", "echopbx-internal", OutboundExtension, outbound[:len(outbound)-1]},
 		{"outbound with a caller that is not an endpoint", "echopbx-internal", OutboundExtension, replaceAppData(outbound, "echopbx_2001", "x&PJSIP/y")},
 		{"outbound with a caller smuggled into the check", "echopbx-internal", OutboundExtension, replaceAppData(outbound, "echopbx_2001", "echopbx_2001\"]?9 Set(x=1")},
-		{"outbound with a Dial to a trunk", "echopbx-internal", OutboundExtension, replaceAppData(outbound, "PJSIP/${ECHOPBX_N}@"+lineA+",60,i", "PJSIP/${ECHOPBX_N}@"+lineA+",60,i&PJSIP/x")},
+		{"outbound with a Dial to a trunk", "echopbx-internal", OutboundExtension, replaceAppData(outbound, lineA+")},60,i", lineA+")},60,i&PJSIP/x")},
 		{"inbound rows in the phone context", "echopbx-internal", lineA, inbound},
 		{"reserved pattern elsewhere", "echopbx-internal", "_9X.", outbound},
 		{"outbound in a non-echopbx context", "internal", OutboundExtension, outbound},

@@ -72,7 +72,7 @@ func TestOutboundUsesOnlyTheTenantsLines(t *testing.T) {
 		{"echopbx-t002-internal", userB, `"echopbx_t002_2001"`, userA, `"echopbx_2001"`},
 	} {
 		got := w.rows(c.context, "_0X.")
-		if !strings.Contains(got, "@"+c.mine+",60,i") || !strings.Contains(got, c.caller) || strings.Contains(got, c.theirs) || strings.Contains(got, c.otherCaller) {
+		if !strings.Contains(got, "@"+c.mine+")},60,i") || !strings.Contains(got, c.caller) || strings.Contains(got, c.theirs) || strings.Contains(got, c.otherCaller) {
 			t.Errorf("%s:\n%s", c.context, got)
 		}
 	}
