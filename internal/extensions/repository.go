@@ -25,13 +25,14 @@ type Extension struct {
 	ProvisioningState string `json:"provisioningState"`
 	SoftphoneEnabled  bool   `json:"softphoneEnabled"`
 	ExternalSIP       bool   `json:"externalSipEnabled"`
+	OutsideCalls      bool   `json:"outsideCallsEnabled"`
 }
 
 // extensionColumns are what scanExtension reads, from the extensions table as e.
-const extensionColumns = `e.id::text,e.extension,e.display_name,e.provisioning_state,e.softphone_enabled,e.sip_enabled`
+const extensionColumns = `e.id::text,e.extension,e.display_name,e.provisioning_state,e.softphone_enabled,e.sip_enabled,e.outside_calls_enabled`
 
 func scanExtension(row interface{ Scan(...any) error }, e *Extension, more ...any) error {
-	return row.Scan(append([]any{&e.ID, &e.Number, &e.Name, &e.ProvisioningState, &e.SoftphoneEnabled, &e.ExternalSIP}, more...)...)
+	return row.Scan(append([]any{&e.ID, &e.Number, &e.Name, &e.ProvisioningState, &e.SoftphoneEnabled, &e.ExternalSIP, &e.OutsideCalls}, more...)...)
 }
 
 type SIPTrunk struct {
@@ -45,6 +46,8 @@ type SIPTrunk struct {
 	HasCredentials    bool   `json:"hasCredentials"`
 	Enabled           bool   `json:"enabled"`
 	ProvisioningState string `json:"provisioningState"`
+	// InboundNumber is where a GXW4108 line's incoming calls ring; empty for other trunks.
+	InboundNumber string `json:"inboundNumber,omitempty"`
 }
 
 type ProvisioningData struct {
@@ -348,6 +351,7 @@ type ExtensionChange struct {
 	Name             *string
 	SoftphoneEnabled *bool
 	ExternalSIP      *bool
+	OutsideCalls     *bool
 	// ExternalCiphertext becomes the external password if the account is on and
 	// has none. Switching the account off discards its password.
 	ExternalCiphertext []byte
@@ -356,10 +360,10 @@ type ExtensionChange struct {
 func (r *Repository) UpdateExtension(ctx context.Context, tenantID, extensionID string, change ExtensionChange) (Extension, error) {
 	var e Extension
 	err := scanExtension(r.db.QueryRowContext(ctx, `UPDATE extensions e SET display_name=COALESCE($3,display_name),
-		softphone_enabled=COALESCE($4,softphone_enabled), sip_enabled=COALESCE($5,sip_enabled),
+		softphone_enabled=COALESCE($4,softphone_enabled), sip_enabled=COALESCE($5,sip_enabled), outside_calls_enabled=COALESCE($7,outside_calls_enabled),
 		sip_password_external_ciphertext=CASE WHEN COALESCE($5,sip_enabled) THEN COALESCE(sip_password_external_ciphertext,$6) END,
 		updated_at=now() WHERE tenant_id=$1::uuid AND id=$2::uuid AND enabled=TRUE RETURNING `+extensionColumns,
-		tenantID, extensionID, change.Name, change.SoftphoneEnabled, change.ExternalSIP, nullableBytes(change.ExternalCiphertext)), &e)
+		tenantID, extensionID, change.Name, change.SoftphoneEnabled, change.ExternalSIP, nullableBytes(change.ExternalCiphertext), change.OutsideCalls), &e)
 	return e, err
 }
 
@@ -426,7 +430,7 @@ func (r *Repository) AssignedSoftphoneCredential(ctx context.Context, tenantID, 
 }
 
 func (r *Repository) ListSIPTrunks(ctx context.Context, tenantID string) ([]SIPTrunk, error) {
-	rows, err := r.db.QueryContext(ctx, `SELECT id::text,name,provider,sip_domain,outbound_proxy,auth_type,auth_username,secret_ciphertext IS NOT NULL,enabled,provisioning_state FROM sip_trunks WHERE tenant_id=$1::uuid ORDER BY name`, tenantID)
+	rows, err := r.db.QueryContext(ctx, `SELECT id::text,name,provider,sip_domain,outbound_proxy,auth_type,auth_username,secret_ciphertext IS NOT NULL,enabled,provisioning_state,inbound_number FROM sip_trunks WHERE tenant_id=$1::uuid ORDER BY name`, tenantID)
 	if err != nil {
 		return nil, err
 	}
@@ -434,7 +438,7 @@ func (r *Repository) ListSIPTrunks(ctx context.Context, tenantID string) ([]SIPT
 	out := make([]SIPTrunk, 0)
 	for rows.Next() {
 		var trunk SIPTrunk
-		if err := rows.Scan(&trunk.ID, &trunk.Name, &trunk.Provider, &trunk.SIPDomain, &trunk.OutboundProxy, &trunk.AuthType, &trunk.AuthUsername, &trunk.HasCredentials, &trunk.Enabled, &trunk.ProvisioningState); err != nil {
+		if err := rows.Scan(&trunk.ID, &trunk.Name, &trunk.Provider, &trunk.SIPDomain, &trunk.OutboundProxy, &trunk.AuthType, &trunk.AuthUsername, &trunk.HasCredentials, &trunk.Enabled, &trunk.ProvisioningState, &trunk.InboundNumber); err != nil {
 			return nil, err
 		}
 		out = append(out, trunk)
@@ -443,7 +447,7 @@ func (r *Repository) ListSIPTrunks(ctx context.Context, tenantID string) ([]SIPT
 }
 
 func (r *Repository) CreateSIPTrunk(ctx context.Context, tenantID string, trunk SIPTrunk, secretCiphertext []byte) (SIPTrunk, error) {
-	err := r.db.QueryRowContext(ctx, `INSERT INTO sip_trunks(name,provider,sip_domain,outbound_proxy,auth_type,auth_username,secret_ciphertext,tenant_id) VALUES($1,$2,$3,$4,$5,$6,$7,$8::uuid) RETURNING id::text,name,provider,sip_domain,outbound_proxy,auth_type,auth_username,secret_ciphertext IS NOT NULL,enabled,provisioning_state`, trunk.Name, trunk.Provider, trunk.SIPDomain, trunk.OutboundProxy, trunk.AuthType, trunk.AuthUsername, nullableBytes(secretCiphertext), tenantID).Scan(&trunk.ID, &trunk.Name, &trunk.Provider, &trunk.SIPDomain, &trunk.OutboundProxy, &trunk.AuthType, &trunk.AuthUsername, &trunk.HasCredentials, &trunk.Enabled, &trunk.ProvisioningState)
+	err := r.db.QueryRowContext(ctx, `INSERT INTO sip_trunks(name,provider,sip_domain,outbound_proxy,auth_type,auth_username,secret_ciphertext,inbound_number,tenant_id) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9::uuid) RETURNING id::text,name,provider,sip_domain,outbound_proxy,auth_type,auth_username,secret_ciphertext IS NOT NULL,enabled,provisioning_state,inbound_number`, trunk.Name, trunk.Provider, trunk.SIPDomain, trunk.OutboundProxy, trunk.AuthType, trunk.AuthUsername, nullableBytes(secretCiphertext), trunk.InboundNumber, tenantID).Scan(&trunk.ID, &trunk.Name, &trunk.Provider, &trunk.SIPDomain, &trunk.OutboundProxy, &trunk.AuthType, &trunk.AuthUsername, &trunk.HasCredentials, &trunk.Enabled, &trunk.ProvisioningState, &trunk.InboundNumber)
 	return trunk, err
 }
 
