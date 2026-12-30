@@ -4,6 +4,8 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+
+	"github.com/EchoPBX/echopbx-gateway/internal/dialplan"
 )
 
 // TenantLink is a link as one of its two tenants sees it. Requester asked and
@@ -239,6 +241,33 @@ func (r *Repository) LinkExtensions(ctx context.Context, ofTenantID, linkID stri
 			return nil, err
 		}
 		out = append(out, p)
+	}
+	return out, rows.Err()
+}
+
+// LinkTargets returns what a tenant may dial: the enabled extensions that the
+// other side of each accepted link has chosen. excludeTenantID, when not empty,
+// leaves out one other tenant, such as one that is being deleted.
+func (r *Repository) LinkTargets(ctx context.Context, callerTenantID, excludeTenantID string) ([]dialplan.LinkRoute, error) {
+	rows, err := r.db.QueryContext(ctx, `SELECT c.number,p.number,e.extension,e.softphone_enabled,e.sip_enabled
+		FROM tenant_links l
+		JOIN tenants c ON c.id=$1::uuid AND c.id IN (l.requester_id,l.target_id)
+		JOIN tenants p ON p.id IN (l.requester_id,l.target_id) AND p.id<>c.id
+		JOIN tenant_link_extensions x ON x.link_id=l.id AND x.tenant_id=p.id
+		JOIN extensions e ON e.tenant_id=x.tenant_id AND e.id=x.extension_id AND e.enabled=TRUE
+		WHERE l.state='accepted' AND p.id IS DISTINCT FROM NULLIF($2,'')::uuid
+		ORDER BY p.number,e.extension`, callerTenantID, excludeTenantID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]dialplan.LinkRoute, 0)
+	for rows.Next() {
+		var route dialplan.LinkRoute
+		if err := rows.Scan(&route.Caller, &route.Callee, &route.Number, &route.Softphone, &route.External); err != nil {
+			return nil, err
+		}
+		out = append(out, route)
 	}
 	return out, rows.Err()
 }

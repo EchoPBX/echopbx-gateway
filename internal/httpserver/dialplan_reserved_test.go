@@ -59,3 +59,15 @@ func TestLinkRowsAreNotListed(t *testing.T) {
 		t.Fatalf("tenant 1 graph: %s", body)
 	}
 }
+
+// A literal *12*101 is how EchoPBX names a call to another tenant, so no tenant
+// may save, read or remove a route under such a number, however it is spelled.
+func TestLinkNumbersCannotBeRoutes(t *testing.T) {
+	w := newContextWorld(t)
+	for _, path := range []string{"echopbx-internal/*2*101", "echopbx-internal/%2A2%2A101"} {
+		w.want(400, w.alice, "PUT", "/v1/dialplan/"+path, w.a, `{"steps":[{"kind":"hangup"}]}`)
+		w.want(400, w.alice, "GET", "/v1/dialplan/"+path, w.a, "")
+		w.want(400, w.alice, "DELETE", "/v1/dialplan/"+path, w.a, "")
+	}
+	w.want(400, w.bob, "PUT", "/v1/dialplan/echopbx-t002-internal/*1*101", w.b, `{"steps":[{"kind":"hangup"}]}`)
+}

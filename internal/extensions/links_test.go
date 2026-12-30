@@ -4,7 +4,10 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"reflect"
 	"testing"
+
+	"github.com/EchoPBX/echopbx-gateway/internal/dialplan"
 )
 
 func TestLinksBetweenTenants(t *testing.T) {
@@ -121,5 +124,65 @@ func TestLinksBetweenTenants(t *testing.T) {
 	}
 	if _, err := repo.Link(ctx, a.ID, cb.ID); !errors.Is(err, sql.ErrNoRows) {
 		t.Fatalf("pending link to a deleted tenant: %v", err)
+	}
+}
+
+func TestLinkTargets(t *testing.T) {
+	d := newTestDB(t).migrate()
+	ctx := context.Background()
+	repo := d.repo
+	a := d.tenant("Alpha")
+	b := d.tenant("Bravo")
+	u := d.user("linker@example.test", "owner")
+	aExt := d.extension(a.ID, "2001", "echopbx_t002_2001")
+	bExt := d.extension(b.ID, "101", "echopbx_t003_101")
+	d.extension(b.ID, "102", "echopbx_t003_102")
+	link, err := repo.CreateLink(ctx, a.ID, b.Number, u)
+	if err != nil {
+		t.Fatalf("request: %v", err)
+	}
+	if err := repo.AcceptLink(ctx, b.ID, link.ID, u); err != nil {
+		t.Fatalf("accept: %v", err)
+	}
+	if err := repo.SetLinkExtensions(ctx, b.ID, link.ID, []string{bExt}); err != nil {
+		t.Fatalf("choose: %v", err)
+	}
+	targets := func(caller, exclude string) []dialplan.LinkRoute {
+		t.Helper()
+		routes, err := repo.LinkTargets(ctx, caller, exclude)
+		if err != nil {
+			t.Fatalf("targets: %v", err)
+		}
+		return routes
+	}
+
+	want := []dialplan.LinkRoute{{Caller: a.Number, Callee: b.Number, Number: "101", Softphone: true}}
+	if got := targets(a.ID, ""); !reflect.DeepEqual(got, want) {
+		t.Fatalf("targets of a: %+v", got)
+	}
+	if got := targets(b.ID, ""); len(got) != 0 {
+		t.Fatalf("a chose nothing, but b may dial %+v", got)
+	}
+	if got := targets(a.ID, b.ID); len(got) != 0 {
+		t.Fatalf("excluded tenant is still a target: %+v", got)
+	}
+	if err := repo.SetLinkExtensions(ctx, a.ID, link.ID, []string{aExt}); err != nil {
+		t.Fatalf("a chooses: %v", err)
+	}
+	mustExec(t, d.migrator, `UPDATE extensions SET softphone_enabled=FALSE,sip_enabled=TRUE WHERE id=$1`, aExt)
+	want = []dialplan.LinkRoute{{Caller: b.Number, Callee: a.Number, Number: "2001", External: true}}
+	if got := targets(b.ID, ""); !reflect.DeepEqual(got, want) {
+		t.Fatalf("targets of b: %+v", got)
+	}
+	mustExec(t, d.migrator, `UPDATE extensions SET enabled=FALSE WHERE id=$1`, bExt)
+	if got := targets(a.ID, ""); len(got) != 0 {
+		t.Fatalf("a disabled extension is still a target: %+v", got)
+	}
+	mustExec(t, d.migrator, `UPDATE extensions SET enabled=TRUE WHERE id=$1`, bExt)
+	if err := repo.MarkLinkRevoked(ctx, a.ID, link.ID); err != nil {
+		t.Fatalf("revoke: %v", err)
+	}
+	if got := targets(a.ID, ""); len(got) != 0 {
+		t.Fatalf("a revoked link still has targets: %+v", got)
 	}
 }
