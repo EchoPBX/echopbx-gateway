@@ -142,6 +142,8 @@ func (s *Server) routes() {
 		_ = json.NewEncoder(w).Encode(map[string]string{"provider": provider})
 	})
 	s.r.Get("/v1/auth/me", s.auth(s.me))
+	s.platformRoutes()
+	s.inviteRoutes()
 	s.r.Get("/v1/permissions", s.tenantRoute(s.listPermissions))
 	s.r.Get("/v1/roles", s.tenantRoute(s.listRoles))
 	s.r.Get("/v1/roles/assignable", s.tenantRoute(s.listAssignableRoles))
@@ -339,7 +341,7 @@ func (s *Server) setUserRole(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	tc := requestTenant(r)
-	if err := s.extensions.SetUserRole(r.Context(), tc.Tenant.ID, userID, input.Role, tc.isOwner()); err != nil {
+	if err := s.extensions.SetUserRole(r.Context(), tc.Tenant.ID, userID, input.Role, tc.Role); err != nil {
 		s.writeMemberError(w, r, err)
 		return
 	}
@@ -369,7 +371,7 @@ func (s *Server) deleteUser(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	tc := requestTenant(r)
-	if err := s.extensions.RemoveMember(r.Context(), tc.Tenant.ID, userID, tc.isOwner()); err != nil {
+	if err := s.extensions.RemoveMember(r.Context(), tc.Tenant.ID, userID, tc.Role); err != nil {
 		s.writeMemberError(w, r, err)
 		return
 	}
@@ -382,7 +384,7 @@ func (s *Server) writeMemberError(w http.ResponseWriter, r *http.Request, err er
 		http.NotFound(w, r)
 	case errors.Is(err, extensions.ErrRoleUnknown):
 		http.Error(w, err.Error(), http.StatusBadRequest)
-	case errors.Is(err, extensions.ErrOwnerOnly):
+	case errors.Is(err, extensions.ErrOwnerOnly), errors.Is(err, extensions.ErrAdminOnly):
 		http.Error(w, err.Error(), http.StatusForbidden)
 	case errors.Is(err, extensions.ErrLastOwner):
 		http.Error(w, err.Error(), http.StatusConflict)
@@ -501,23 +503,7 @@ func (s *Server) deleteRole(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) auth(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		tok := r.Header.Get("Authorization")
-		var claims map[string]any
-		if strings.HasPrefix(tok, "Bearer ") && s.jwt != nil && s.jwtErr == nil {
-			parsed, err := s.jwt.Verify(strings.TrimPrefix(tok, "Bearer "))
-			if err == nil {
-				claims = map[string]any(parsed)
-			}
-		}
-		if claims == nil {
-			cookie, err := r.Cookie("echopbx_session")
-			if err == nil && s.extensions != nil {
-				user, lookupErr := s.extensions.UserForSession(r.Context(), cookie.Value)
-				if lookupErr == nil {
-					claims = map[string]any{"sub": user.ID, "email": user.Email, "name": user.Name}
-				}
-			}
-		}
+		claims := s.sessionClaims(r)
 		if claims == nil {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
@@ -527,6 +513,28 @@ func (s *Server) auth(next http.HandlerFunc) http.HandlerFunc {
 }
 
 type claimsContextKey struct{}
+
+// sessionClaims returns who is signed in, or nil.
+func (s *Server) sessionClaims(r *http.Request) map[string]any {
+	tok := r.Header.Get("Authorization")
+	var claims map[string]any
+	if strings.HasPrefix(tok, "Bearer ") && s.jwt != nil && s.jwtErr == nil {
+		parsed, err := s.jwt.Verify(strings.TrimPrefix(tok, "Bearer "))
+		if err == nil {
+			claims = map[string]any(parsed)
+		}
+	}
+	if claims == nil {
+		cookie, err := r.Cookie("echopbx_session")
+		if err == nil && s.extensions != nil {
+			user, lookupErr := s.extensions.UserForSession(r.Context(), cookie.Value)
+			if lookupErr == nil {
+				claims = map[string]any{"sub": user.ID, "email": user.Email, "name": user.Name}
+			}
+		}
+	}
+	return claims
+}
 
 func (s *Server) oidcClient() oidc.Client {
 	return oidc.Client{Issuer: s.cfg.Auth.OIDCIssuer, ClientID: s.cfg.Auth.OIDCClientID, ClientSecret: s.cfg.Auth.OIDCSecret, RedirectURL: s.cfg.Auth.OIDCRedirect}
@@ -650,7 +658,7 @@ func (s *Server) oidcCallback(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) login(w http.ResponseWriter, r *http.Request) {
-	if s.cfg.Auth.OIDCIssuer != "" || !s.cfg.HTTP.DevMode {
+	if !s.localSignIn() {
 		http.Error(w, "use Keycloak sign-in", http.StatusNotFound)
 		return
 	}
@@ -696,10 +704,17 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "authentication unavailable", http.StatusServiceUnavailable)
 		return
 	}
-	http.SetCookie(w, &http.Cookie{Name: "echopbx_session", Value: token, Path: "/", HttpOnly: true, Secure: s.secureCookiesEnabled(), SameSite: http.SameSiteLaxMode, MaxAge: 8 * 60 * 60})
+	s.setSessionCookie(w, token)
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(user)
 }
+
+func (s *Server) setSessionCookie(w http.ResponseWriter, token string) {
+	http.SetCookie(w, &http.Cookie{Name: "echopbx_session", Value: token, Path: "/", HttpOnly: true, Secure: s.secureCookiesEnabled(), SameSite: http.SameSiteLaxMode, MaxAge: 8 * 60 * 60})
+}
+
+// localSignIn reports whether accounts may use a password here.
+func (s *Server) localSignIn() bool { return s.cfg.Auth.OIDCIssuer == "" && s.cfg.HTTP.DevMode }
 
 func (s *Server) clientAddress(r *http.Request) string {
 	if s.isTrustedProxy(r.RemoteAddr) {

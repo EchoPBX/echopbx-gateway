@@ -2,12 +2,15 @@ package extensions
 
 import (
 	"context"
+	"database/sql"
 	"errors"
+	"slices"
 )
 
 var (
 	ErrLastOwner   = errors.New("the last owner or admin of a tenant cannot be removed or demoted")
 	ErrOwnerOnly   = errors.New("only an owner can grant or remove the owner role")
+	ErrAdminOnly   = errors.New("only an owner or admin can grant or remove the admin role")
 	ErrRoleUnknown = errors.New("role does not exist")
 )
 
@@ -37,45 +40,38 @@ func (r *Repository) GetUser(ctx context.Context, tenantID, userID string) (User
 }
 
 // SetUserRole changes a member's role in one tenant.
-func (r *Repository) SetUserRole(ctx context.Context, tenantID, userID, role string, actorIsOwner bool) error {
-	return r.changeMember(ctx, tenantID, userID, role, actorIsOwner)
+func (r *Repository) SetUserRole(ctx context.Context, tenantID, userID, role, actorRole string) error {
+	return r.changeMember(ctx, tenantID, userID, role, actorRole)
 }
 
 // RemoveMember removes the membership with the tenant's assignments and
 // contacts for that user. The account and the call history are kept.
-func (r *Repository) RemoveMember(ctx context.Context, tenantID, userID string, actorIsOwner bool) error {
-	return r.changeMember(ctx, tenantID, userID, "", actorIsOwner)
+func (r *Repository) RemoveMember(ctx context.Context, tenantID, userID, actorRole string) error {
+	return r.changeMember(ctx, tenantID, userID, "", actorRole)
 }
 
 // changeMember sets the member's role, or removes the member when role is empty.
-func (r *Repository) changeMember(ctx context.Context, tenantID, userID, role string, actorIsOwner bool) error {
+func (r *Repository) changeMember(ctx context.Context, tenantID, userID, role, actorRole string) error {
 	tx, err := r.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-	// Changes to one tenant's members take turns, so two of them cannot each
-	// count the other's owner and leave none.
+	// Changes to one tenant's members take turns; see keepsAdministrators.
 	var locked string
 	if err = tx.QueryRowContext(ctx, `SELECT id::text FROM tenants WHERE id=$1::uuid FOR NO KEY UPDATE`, tenantID).Scan(&locked); err != nil {
 		return noRowsForBadID(err)
 	}
 	var current string
-	var owners, admins int
 	err = tx.QueryRowContext(ctx, `SELECT m.role FROM tenant_memberships m JOIN users u ON u.id=m.user_id WHERE m.tenant_id=$1::uuid AND m.user_id=$2::uuid AND u.active=TRUE`, tenantID, userID).Scan(&current)
 	if err != nil {
 		return noRowsForBadID(err)
 	}
-	if !actorIsOwner && (current == "owner" || role == "owner") {
-		return ErrOwnerOnly
-	}
-	err = tx.QueryRowContext(ctx, `SELECT count(*) FILTER (WHERE m.role='owner'),count(*) FILTER (WHERE m.role IN ('owner','admin')) FROM tenant_memberships m JOIN users u ON u.id=m.user_id WHERE m.tenant_id=$1::uuid AND u.active=TRUE`, tenantID).Scan(&owners, &admins)
-	if err != nil {
+	if err = MayGrant(actorRole, current, role); err != nil {
 		return err
 	}
-	administers := func(name string) bool { return name == "owner" || name == "admin" }
-	if (current == "owner" && role != "owner" && owners == 1) || (administers(current) && !administers(role) && admins == 1) {
-		return ErrLastOwner
+	if err = keepsAdministrators(ctx, tx, tenantID, current, role); err != nil {
+		return err
 	}
 	if role == "" {
 		if _, err = tx.ExecContext(ctx, `DELETE FROM contacts WHERE tenant_id=$1::uuid AND user_id=$2::uuid`, tenantID, userID); err != nil {
@@ -92,4 +88,37 @@ func (r *Repository) changeMember(ctx context.Context, tenantID, userID, role st
 		return err
 	}
 	return tx.Commit()
+}
+
+// MayGrant says whether a member with actorRole may handle the given roles:
+// owner is for owners, and admin is for owners and admins. A custom role that
+// manages users must not be able to reach either.
+func MayGrant(actorRole string, roles ...string) error {
+	if actorRole == "owner" {
+		return nil
+	}
+	if slices.Contains(roles, "owner") {
+		return ErrOwnerOnly
+	}
+	if actorRole != "admin" && slices.Contains(roles, "admin") {
+		return ErrAdminOnly
+	}
+	return nil
+}
+
+// keepsAdministrators refuses to move a member from current to next (empty when
+// they leave) if the tenant would lose its last owner, or its last owner or
+// admin. The caller holds the tenant row, so that two changes cannot each count
+// the other's owner and leave none.
+func keepsAdministrators(ctx context.Context, tx *sql.Tx, tenantID, current, next string) error {
+	var owners, admins int
+	err := tx.QueryRowContext(ctx, `SELECT count(*) FILTER (WHERE m.role='owner'),count(*) FILTER (WHERE m.role IN ('owner','admin')) FROM tenant_memberships m JOIN users u ON u.id=m.user_id WHERE m.tenant_id=$1::uuid AND u.active=TRUE`, tenantID).Scan(&owners, &admins)
+	if err != nil {
+		return err
+	}
+	administers := func(name string) bool { return name == "owner" || name == "admin" }
+	if (current == "owner" && next != "owner" && owners == 1) || (administers(current) && !administers(next) && admins == 1) {
+		return ErrLastOwner
+	}
+	return nil
 }

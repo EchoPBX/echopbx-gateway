@@ -2,6 +2,12 @@ openapi: 3.0.3
 info:
   title: EchoPBX Gateway API
   version: 0.1.0
+  description: >-
+    Tenant routes (users, roles, permissions, extensions, me/*, calls, dialplan,
+    sip-trunks, softphone, invites) act in the tenant named by the
+    X-EchoPBX-Tenant header (?tenant= on /v1/softphone/ws only). A member of
+    exactly one tenant may omit it. Missing and not inferable: 400 "tenant
+    required". Not a member: 403. Platform admins act as owner in every tenant.
 servers:
   - url: http://localhost:8080
 paths:
@@ -72,7 +78,7 @@ paths:
     get:
       security: [{ bearerAuth: [] }, { sessionCookie: [] }]
       responses:
-        '200': { description: Current authenticated user }
+        '200': { description: 'Account, platformAdmin, memberships, and the tenant, role and permissions for the tenant header' }
         '401': { description: No active session }
   /v1/permissions:
     get:
@@ -208,7 +214,7 @@ paths:
         '503': { description: SIP signaling proxy is not configured }
   /v1/users:
     get:
-      summary: List active users for assignment administration
+      summary: List the tenant's members
       security: [{ bearerAuth: [] }, { sessionCookie: [] }]
       responses:
         '200': { description: Active users }
@@ -220,10 +226,20 @@ paths:
       parameters:
         - { name: userID, in: path, required: true, schema: { type: string, format: uuid } }
       responses:
-        '200': { description: User details }
+        '200': { description: User details; role is the role in the tenant }
         '400': { description: Invalid user id }
         '403': { description: users.manage required }
-        '404': { description: User not found or inactive }
+        '404': { description: Not a member of the tenant }
+    delete:
+      summary: Remove a member from the tenant; the account is kept
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      parameters:
+        - { name: userID, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '204': { description: Membership, assignments and contacts removed }
+        '403': { description: 'users.manage required; only owners remove owners, only owners and admins remove admins' }
+        '404': { description: Not a member of the tenant }
+        '409': { description: Yourself, or the last owner or admin }
   /v1/users/{userID}/role:
     put:
       summary: Assign a role to an active user
@@ -238,8 +254,9 @@ paths:
       responses:
         '204': { description: User role updated }
         '400': { description: Invalid or unknown role }
-        '403': { description: users.manage required }
-        '409': { description: User not found or last owner/admin cannot be demoted }
+        '403': { description: 'users.manage required; only owners change the owner role, only owners and admins change the admin role' }
+        '404': { description: Not a member of the tenant }
+        '409': { description: The last owner or admin cannot be demoted }
   /v1/extensions:
     get:
       summary: List enabled extensions for assignment administration
@@ -369,6 +386,151 @@ paths:
         '204': { description: Assignment removed }
         '403': { description: users.manage required }
         '404': { description: Assignment not found }
+  /v1/platform/tenants:
+    get:
+      summary: List tenants
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      responses:
+        '200': { description: "[{id,number,name,members,extensions}]" }
+        '403': { description: Platform administrator or allowed browser origin required }
+    post:
+      summary: Create a tenant with the owner, admin, supervisor and agent roles
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object, required: [name], properties: { name: { type: string, maxLength: 80 } } }
+      responses:
+        '201': { description: "{id,number,name}" }
+        '400': { description: Invalid name }
+        '403': { description: Platform administrator or allowed browser origin required }
+        '409': { description: Duplicate name or no tenant numbers left }
+  /v1/platform/tenants/{tenantID}:
+    parameters:
+      - { name: tenantID, in: path, required: true, schema: { type: string, format: uuid } }
+    put:
+      summary: Rename a tenant
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object, required: [name], properties: { name: { type: string, maxLength: 80 } } }
+      responses:
+        '200': { description: "{id,number,name}" }
+        '403': { description: Platform administrator or allowed browser origin required }
+        '404': { description: Unknown tenant }
+        '409': { description: Duplicate name }
+    delete:
+      summary: Delete an empty tenant
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      responses:
+        '204': { description: Deleted }
+        '403': { description: Platform administrator or allowed browser origin required }
+        '404': { description: Unknown tenant }
+        '409': { description: Tenant 1, or it still has extensions or trunks }
+  /v1/platform/users:
+    get:
+      summary: List accounts and their memberships
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      responses:
+        '200': { description: "[{id,email,name,platformAdmin,memberships}]" }
+        '403': { description: Platform administrator or allowed browser origin required }
+  /v1/platform/users/{userID}:
+    parameters:
+      - { name: userID, in: path, required: true, schema: { type: string, format: uuid } }
+    put:
+      summary: Grant or remove platform administration
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object, required: [platformAdmin], properties: { platformAdmin: { type: boolean } } }
+      responses:
+        '204': { description: Saved }
+        '403': { description: Platform administrator or allowed browser origin required }
+        '404': { description: Unknown account }
+        '409': { description: Last platform admin }
+    delete:
+      summary: Delete an account
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      responses:
+        '204': { description: Deleted }
+        '403': { description: Platform administrator or allowed browser origin required }
+        '404': { description: Unknown account }
+        '409': { description: "Yourself, the last platform admin, or the last owner or admin of a tenant" }
+  /v1/platform/invites:
+    post:
+      summary: Invite an email address into one or more tenants
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object, required: [email, tenants], properties: { email: { type: string, format: email }, tenants: { type: array, items: { type: object, required: [tenantId, role], properties: { tenantId: { type: string, format: uuid }, role: { type: string } } } } } }
+      responses:
+        '201': { description: "{id,email,expiresAt,token}; the token is shown once" }
+        '400': { description: Invalid email, tenant or role }
+        '403': { description: Platform administrator or allowed browser origin required }
+  /v1/invites:
+    get:
+      summary: List the tenant's pending invites
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      responses:
+        '200': { description: "[{id,email,role,expiresAt}]" }
+        '403': { description: users.manage required }
+    post:
+      summary: Invite an email address into the tenant for 7 days
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object, required: [email, role], properties: { email: { type: string, format: email }, role: { type: string } } }
+      responses:
+        '201': { description: "{id,email,expiresAt,token}; the token is shown once" }
+        '400': { description: Invalid email or role }
+        '403': { description: users.manage required; only owners invite owners, only owners and admins invite admins }
+  /v1/invites/{id}:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+    delete:
+      summary: Withdraw a pending invite
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      responses:
+        '204': { description: Withdrawn }
+        '403': { description: users.manage required }
+        '404': { description: No such pending invite }
+  /v1/invite/{token}:
+    parameters:
+      - { name: token, in: path, required: true, schema: { type: string } }
+    get:
+      summary: Show a pending invite
+      security: []
+      responses:
+        '200': { description: "{email,tenants:[{name,role}],accountExists,localSignup}" }
+        '404': { description: "Unknown, used or expired" }
+  /v1/invite/{token}/accept:
+    parameters:
+      - { name: token, in: path, required: true, schema: { type: string } }
+    post:
+      summary: Accept an invite
+      description: With a session whose email matches, joins the tenants (no body). Without a session, with local sign-in and no account, name and password create the account and sign it in.
+      security: [{}, { sessionCookie: [] }, { bearerAuth: [] }]
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: { type: object, required: [name, password], properties: { name: { type: string }, password: { type: string, format: password, minLength: 12, maxLength: 72 } } }
+      responses:
+        '204': { description: Accepted }
+        '400': { description: Invalid name or password }
+        '401': { description: Sign in first }
+        '403': { description: Invite is for a different email, or origin rejected }
+        '404': { description: 'Unknown, used or expired' }
+        '429': { description: Rate limit exceeded }
 components:
   securitySchemes:
     bearerAuth:

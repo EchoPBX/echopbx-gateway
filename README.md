@@ -27,6 +27,31 @@ TLS-terminating ingress or configure TLS before exposing a deployment. Never
 expose Asterisk ARI or its private `/ws` listener to browsers or the public
 internet.
 
+## Tenants
+
+Every user role, extension, trunk, contact, call and dialplan context belongs to
+a tenant. An account (one per email) can be a member of several, with a role in
+each. Platform admins manage tenants and accounts under `/v1/platform/*`, and
+act as owner in every tenant. Requests name their tenant with the
+`X-EchoPBX-Tenant` header (`?tenant=` for the softphone WebSocket). People join
+through invite links, which work once and expire after 7 days.
+
+**Before deploying this gateway, apply `db/migrations/012_tenants.sql`.** It does
+not work against the older schema. Back up the EchoPBX application database
+first (not Asterisk Realtime), then apply it once as `echopbx_migrator` or a
+superuser:
+
+```sh
+pg_dump -Fc -f echopbx-before-tenants.dump echopbx
+psql -v ON_ERROR_STOP=1 -d echopbx -f db/migrations/012_tenants.sql
+```
+
+It moves existing data into tenant 1 (`Default`) and makes existing owners
+platform admins.
+
+Only tenant 1 is written to Asterisk for now. Other tenants' extensions and
+dialplan routes stay pending until Asterisk contexts are per tenant.
+
 ## Keycloak sign-in
 
 The console uses a server-side OIDC authorization-code flow with PKCE S256. The
@@ -36,9 +61,9 @@ JavaScript never receives Keycloak access or ID tokens. Configure
 `ECHOPBX_OIDC_REDIRECT_URL`, and `ECHOPBX_OIDC_CONSOLE_URL` in the ignored local
 environment file. Keep the confidential-client secret out of Git and chat.
 
-The first Keycloak sign-in links only to an existing active EchoPBX account with
-the same verified email address. EchoPBX roles remain authoritative; new users
-must first be provisioned in EchoPBX. Apply
+The first Keycloak sign-in links to the active EchoPBX account with the same
+verified email address, or creates an account that belongs to no tenant until it
+accepts an invite. EchoPBX roles remain authoritative. Apply
 `db/migrations/004_keycloak_identity.sql` to the EchoPBX application database
 before trying the first OIDC login. Do not apply it to Asterisk Realtime.
 
@@ -53,6 +78,9 @@ active; do not broaden redirects to wildcards.
 go test ./...
 go vet ./...
 ```
+
+The database tests skip unless `ECHOPBX_TEST_DATABASE_URL` is set. To run them
+against a disposable PostgreSQL container, first `eval "$(scripts/test-db.sh)"`.
 
 The automated tests cover API authorization, extension assignment, credential
 handling, Realtime projection, and SIP WebSocket proxy behavior with fakes.

@@ -199,13 +199,9 @@ func (r *Repository) SetPlatformAdmin(ctx context.Context, userID string, admin 
 	}
 	defer tx.Rollback()
 	if !admin {
-		// Locking every admin makes concurrent demotions take turns, so they
-		// cannot each count the other and leave none.
-		var count int
-		var isAdmin bool
-		err = tx.QueryRowContext(ctx, `SELECT count(*),COALESCE(bool_or(id=$1::uuid),FALSE) FROM (SELECT id FROM users WHERE platform_admin AND active ORDER BY id FOR UPDATE) admins`, userID).Scan(&count, &isAdmin)
+		count, isAdmin, err := lockPlatformAdmins(ctx, tx, userID)
 		if err != nil {
-			return noRowsForBadID(err)
+			return err
 		}
 		if isAdmin && count == 1 {
 			return ErrLastPlatformAdmin
@@ -219,6 +215,14 @@ func (r *Repository) SetPlatformAdmin(ctx context.Context, userID string, admin 
 		return err
 	}
 	return tx.Commit()
+}
+
+// lockPlatformAdmins counts the platform admins and reports whether userID is
+// one. Locking them all makes concurrent demotions and deletions take turns, so
+// they cannot each count the other and leave none.
+func lockPlatformAdmins(ctx context.Context, tx *sql.Tx, userID string) (count int, isAdmin bool, err error) {
+	err = tx.QueryRowContext(ctx, `SELECT count(*),COALESCE(bool_or(id=$1::uuid),FALSE) FROM (SELECT id FROM users WHERE platform_admin AND active ORDER BY id FOR UPDATE) admins`, userID).Scan(&count, &isAdmin)
+	return count, isAdmin, noRowsForBadID(err)
 }
 
 func tenantName(name string) (string, error) {
