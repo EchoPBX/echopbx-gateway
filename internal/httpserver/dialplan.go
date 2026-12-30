@@ -118,6 +118,9 @@ func (s *Server) createDialplanContext(w http.ResponseWriter, r *http.Request) {
 		s.writeDialplanError(w, err)
 		return
 	}
+	s.asteriskMu.Lock()
+	s.trySyncContexts(r.Context(), "create context")
+	s.asteriskMu.Unlock()
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusCreated)
 	_ = json.NewEncoder(w).Encode(dialplanContextView{Name: body.Name, Phone: body.Name == s.phoneContext(requestTenant(r).Tenant), Routes: []dialplan.Route{}})
@@ -140,6 +143,8 @@ func (s *Server) deleteDialplanContext(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "dialplan storage is unavailable", http.StatusServiceUnavailable)
 		return
 	}
+	s.asteriskMu.Lock()
+	defer s.asteriskMu.Unlock()
 	err := s.extensions.DeleteDialplanContext(r.Context(), requestTenant(r).Tenant.ID, name)
 	if errors.Is(err, sql.ErrNoRows) {
 		http.NotFound(w, r)
@@ -153,6 +158,7 @@ func (s *Server) deleteDialplanContext(w http.ResponseWriter, r *http.Request) {
 		s.writeDialplanError(w, err)
 		return
 	}
+	s.trySyncContexts(r.Context(), "delete context")
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -203,7 +209,7 @@ func (s *Server) saveDialplanRoute(w http.ResponseWriter, r *http.Request) {
 				return true, nil
 			}
 			owned, err := s.extensions.DialplanContextExists(r.Context(), tenant.ID, name)
-			if err != nil || owned || !inAsterisk(tenant) {
+			if err != nil || owned || !ownsUnmanagedContexts(tenant) {
 				return owned, err
 			}
 			// Tenant 1 may also jump into contexts Asterisk defines itself.
@@ -221,13 +227,15 @@ func (s *Server) saveDialplanRoute(w http.ResponseWriter, r *http.Request) {
 		s.writeDialplanError(w, err)
 		return
 	}
+	s.asteriskMu.Lock()
+	defer s.asteriskMu.Unlock()
 	previous, err := s.extensions.GetDialplanRoute(r.Context(), tenant.ID, contextName, extension)
 	missing := errors.Is(err, sql.ErrNoRows)
 	if err != nil && !missing {
 		s.writeDialplanError(w, err)
 		return
 	}
-	if missing && s.realtimeProjector != nil && inAsterisk(tenant) {
+	if missing && s.realtimeProjector != nil && ownsUnmanagedContexts(tenant) {
 		groups, state, ferr := s.asteriskGroups(r.Context())
 		if ferr != nil {
 			s.writeDialplanError(w, ferr)
@@ -253,7 +261,7 @@ func (s *Server) saveDialplanRoute(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	published := false
-	if s.realtimeProjector != nil && inAsterisk(tenant) {
+	if s.realtimeProjector != nil && s.inAsterisk(tenant) {
 		if err := s.publishDialplan(r.Context(), saved); err != nil {
 			s.restoreDialplanRoute(r.Context(), tenant, contextName, extension, previous, missing)
 			s.log.Warn("publish dialplan route failed", zap.String("context", contextName), zap.String("extension", extension), zap.Error(err))
@@ -261,6 +269,13 @@ func (s *Server) saveDialplanRoute(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		published = true
+		// Saving a route can create its context, which Asterisk must load.
+		if contextName != s.cfg.AsteriskRealtime.PJSIPContext {
+			if err := s.syncContexts(r.Context()); err != nil {
+				s.log.Warn("update Asterisk contexts failed", zap.String("after", "save route"), zap.Error(err))
+				published = false
+			}
+		}
 	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(savedDialplanRoute{Route: saved, Published: published})
@@ -279,6 +294,8 @@ func (s *Server) deleteDialplanRoute(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	tenant := requestTenant(r).Tenant
+	s.asteriskMu.Lock()
+	defer s.asteriskMu.Unlock()
 	if _, err := s.extensions.GetDialplanRoute(r.Context(), tenant.ID, contextName, extension); errors.Is(err, sql.ErrNoRows) {
 		http.NotFound(w, r)
 		return
@@ -286,7 +303,7 @@ func (s *Server) deleteDialplanRoute(w http.ResponseWriter, r *http.Request) {
 		s.writeDialplanError(w, err)
 		return
 	}
-	if s.realtimeProjector != nil && inAsterisk(tenant) {
+	if s.realtimeProjector != nil && s.inAsterisk(tenant) {
 		if err := s.realtimeProjector.DeleteDialplan(r.Context(), contextName, extension); err != nil {
 			s.log.Warn("delete Asterisk dialplan route failed", zap.Error(err))
 			http.Error(w, "unable to remove the route from Asterisk", http.StatusBadGateway)
@@ -303,15 +320,6 @@ func (s *Server) deleteDialplanRoute(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
-}
-
-// phoneContext is where a tenant's extensions are dialled. Only tenant 1 has
-// one until contexts are per tenant in Asterisk.
-func (s *Server) phoneContext(tenant extensions.Tenant) string {
-	if !inAsterisk(tenant) {
-		return ""
-	}
-	return s.cfg.AsteriskRealtime.PJSIPContext
 }
 
 // contextAvailable answers 404 for a context another tenant has.
@@ -345,12 +353,15 @@ func (s *Server) loadDialplanGraph(ctx context.Context, tenant extensions.Tenant
 	}
 	asteriskState := "not_configured"
 	var readonly []dialplan.Route
-	// Unmanaged Realtime contexts belong to tenant 1.
-	if s.realtimeProjector != nil && inAsterisk(tenant) {
+	if s.realtimeProjector != nil && s.inAsterisk(tenant) {
 		groups, state, gerr := s.asteriskGroups(ctx)
 		asteriskState = state
 		if gerr != nil {
 			return dialplanGraph{}, gerr
+		}
+		// Unmanaged Realtime contexts belong to tenant 1.
+		if !ownsUnmanagedContexts(tenant) {
+			groups = nil
 		}
 		for _, group := range groups {
 			key := group.context + "\x00" + group.extension
@@ -424,6 +435,10 @@ func (s *Server) asteriskGroups(ctx context.Context) ([]asteriskGroup, string, e
 	order := make([]asteriskGroup, 0)
 	index := map[string]int{}
 	for _, rule := range rules {
+		// Only tenant 1 reads these groups; other tenants' contexts are not its own.
+		if !extensions.DialplanContextNameAllowed(1, rule.Context) {
+			continue
+		}
 		key := rule.Context + "\x00" + rule.Extension
 		at, ok := index[key]
 		if !ok {
@@ -459,7 +474,7 @@ func (s *Server) adoptAsteriskGroup(ctx context.Context, tenant extensions.Tenan
 }
 
 func (s *Server) foreignDialplan(ctx context.Context, tenant extensions.Tenant, contextName, extension string) (dialplan.Route, bool, error) {
-	if s.realtimeProjector == nil || !inAsterisk(tenant) {
+	if s.realtimeProjector == nil || !ownsUnmanagedContexts(tenant) {
 		return dialplan.Route{}, false, nil
 	}
 	groups, _, err := s.asteriskGroups(ctx)
@@ -523,8 +538,8 @@ func (s *Server) restoreDialplanRoute(ctx context.Context, tenant extensions.Ten
 }
 
 func (s *Server) retireExtensionRoute(ctx context.Context, tenant extensions.Tenant, number, endpointID string) error {
-	// The phone route belongs to tenant 1; another tenant's extension with the
-	// same number must leave it alone.
+	// Each tenant's phone route is in its own context; a tenant that is not in
+	// Asterisk has none.
 	if phone := s.phoneContext(tenant); phone != "" {
 		if s.realtimeProjector != nil && dialplan.ValidContext(phone) && dialplan.ValidExtension(number) {
 			if err := s.realtimeProjector.DeleteDialplan(ctx, phone, number); err != nil {
@@ -554,7 +569,7 @@ func (s *Server) retireExtensionRoute(ctx context.Context, tenant extensions.Ten
 		if err != nil {
 			return err
 		}
-		if s.realtimeProjector != nil && inAsterisk(tenant) {
+		if s.realtimeProjector != nil && s.inAsterisk(tenant) {
 			if err := s.publishDialplan(ctx, saved); err != nil {
 				return err
 			}

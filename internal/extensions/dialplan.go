@@ -101,6 +101,25 @@ func (r *Repository) DeleteDialplanContext(ctx context.Context, tenantID, name s
 	return ErrDialplanContextInUse
 }
 
+// AsteriskContextNames lists every tenant's dialplan contexts, plus the phone
+// context of each tenant after the first whether or not it has routes yet.
+func (r *Repository) AsteriskContextNames(ctx context.Context) ([]string, error) {
+	rows, err := r.db.QueryContext(ctx, `SELECT name FROM dialplan_contexts UNION SELECT 'echopbx-t' || lpad(number::text,3,'0') || '-internal' FROM tenants WHERE number>1 ORDER BY 1`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var names []string
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return nil, err
+		}
+		names = append(names, name)
+	}
+	return names, rows.Err()
+}
+
 // DialplanContextExists reports whether the tenant has the context.
 func (r *Repository) DialplanContextExists(ctx context.Context, tenantID, name string) (bool, error) {
 	var exists bool

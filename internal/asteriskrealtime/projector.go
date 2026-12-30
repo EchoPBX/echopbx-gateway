@@ -43,7 +43,8 @@ type DialplanRule struct {
 }
 
 type Projector struct {
-	db *sql.DB
+	db             *sql.DB
+	tenantContexts bool
 }
 
 // New is optional for local UI development. When configured, all five
@@ -69,7 +70,7 @@ func New(cfg config.Config) (*Projector, error) {
 	}
 	db.SetMaxOpenConns(4)
 	db.SetMaxIdleConns(2)
-	return &Projector{db: db}, nil
+	return &Projector{db: db, tenantContexts: cfg.AsteriskRealtime.TenantContexts}, nil
 }
 
 func (p *Projector) Close() error {
@@ -126,6 +127,9 @@ func (p *Projector) ValidateSchema(ctx context.Context) error {
 	}
 	if !extensionIDSequenceUsable {
 		return errors.New("Asterisk Realtime role needs USAGE on sequence extensions_id_seq")
+	}
+	if p.tenantContexts {
+		return p.validateContextsSchema(ctx)
 	}
 	return nil
 }

@@ -151,7 +151,10 @@ func (r *Repository) RenameTenant(ctx context.Context, id, name string) error {
 
 // DeleteTenant removes an empty tenant with its roles, memberships, contacts,
 // call history, dialplan and invites. Accounts are kept.
-func (r *Repository) DeleteTenant(ctx context.Context, id string) error {
+//
+// beforeCommit runs with the tenant locked and already found deletable, to
+// remove what lives outside this database. An error from it keeps the tenant.
+func (r *Repository) DeleteTenant(ctx context.Context, id string, beforeCommit ...func(number int) error) error {
 	tx, err := r.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -176,6 +179,11 @@ func (r *Repository) DeleteTenant(ctx context.Context, id string) error {
 		`DELETE FROM tenants WHERE id=$1::uuid`,
 	} {
 		if _, err = tx.ExecContext(ctx, query, id); err != nil {
+			return err
+		}
+	}
+	for _, hook := range beforeCommit {
+		if err := hook(number); err != nil {
 			return err
 		}
 	}

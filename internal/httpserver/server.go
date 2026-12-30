@@ -50,7 +50,13 @@ type Server struct {
 		ListDialplan(context.Context) ([]asteriskrealtime.DialplanRule, error)
 		ReplaceDialplan(context.Context, string, string, []asteriskrealtime.DialplanPriority) error
 		DeleteDialplan(context.Context, string, string) error
+		SyncContexts(context.Context, []string) error
+		DeleteTenantDialplan(context.Context, int) error
 	}
+	dialplanReloader interface{ ReloadDialplan(context.Context) error }
+	// asteriskMu serialises configuration changes that reach Asterisk, so a
+	// context sync or tenant deletion never interleaves with a publish.
+	asteriskMu       sync.Mutex
 	sipWebSocketDial func(context.Context, string) (*websocket.Conn, error)
 	secretBox        *secrets.Box
 	loginMu          sync.Mutex
@@ -95,6 +101,8 @@ func (s *Server) SetRealtimeProjector(projector interface {
 	ListDialplan(context.Context) ([]asteriskrealtime.DialplanRule, error)
 	ReplaceDialplan(context.Context, string, string, []asteriskrealtime.DialplanPriority) error
 	DeleteDialplan(context.Context, string, string) error
+	SyncContexts(context.Context, []string) error
+	DeleteTenantDialplan(context.Context, int) error
 }) {
 	s.realtimeProjector = projector
 }

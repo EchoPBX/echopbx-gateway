@@ -76,10 +76,12 @@ func (s *Server) createExtension(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "unable to create extension", http.StatusInternalServerError)
 		return
 	}
-	if s.realtimeProjector != nil && inAsterisk(tenant) {
+	if s.realtimeProjector != nil && s.inAsterisk(tenant) {
+		s.asteriskMu.Lock()
+		defer s.asteriskMu.Unlock()
 		if err := s.projectExtension(r.Context(), tenant, extension.ID); err != nil {
 			s.log.Warn("extension Realtime provisioning failed", zap.String("extension_id", extension.ID), zap.Error(err))
-			_ = s.extensions.SetProvisioningState(r.Context(), tenant.ID, extension.ID, "error")
+			s.markProvisioningError(r.Context(), tenant.ID, extension.ID)
 			extension.ProvisioningState = "error"
 		} else {
 			extension.ProvisioningState = "active"
@@ -151,7 +153,7 @@ func (s *Server) provisionExtension(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "unable to provision extension", http.StatusInternalServerError)
 		return
 	}
-	if !inAsterisk(tenant) {
+	if !s.inAsterisk(tenant) {
 		http.Error(w, "this tenant's extensions cannot be provisioned in Asterisk yet", http.StatusConflict)
 		return
 	}
@@ -163,13 +165,15 @@ func (s *Server) provisionExtension(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "extension credential encryption key is not configured", http.StatusServiceUnavailable)
 		return
 	}
+	s.asteriskMu.Lock()
+	defer s.asteriskMu.Unlock()
 	if err := s.projectExtension(r.Context(), tenant, extensionID); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			http.NotFound(w, r)
 			return
 		}
 		s.log.Warn("extension Realtime provisioning failed", zap.String("extension_id", extensionID), zap.Error(err))
-		_ = s.extensions.SetProvisioningState(r.Context(), tenant.ID, extensionID, "error")
+		s.markProvisioningError(r.Context(), tenant.ID, extensionID)
 		http.Error(w, "unable to provision extension in Asterisk Realtime", http.StatusBadGateway)
 		return
 	}
@@ -200,7 +204,9 @@ func (s *Server) deleteExtension(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "unable to delete extension", http.StatusInternalServerError)
 		return
 	}
-	if s.realtimeProjector != nil && inAsterisk(tenant) {
+	s.asteriskMu.Lock()
+	defer s.asteriskMu.Unlock()
+	if s.realtimeProjector != nil && s.inAsterisk(tenant) {
 		if err := s.realtimeProjector.RemoveEndpoint(r.Context(), endpointID); err != nil {
 			s.log.Warn("remove Asterisk endpoint failed", zap.String("endpoint_id", endpointID), zap.Error(err))
 			http.Error(w, "unable to remove the extension from Asterisk", http.StatusInternalServerError)
@@ -225,15 +231,19 @@ func (s *Server) deleteExtension(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
-// inAsterisk reports whether a tenant's objects are written to Asterisk
-// Realtime. Until contexts are per tenant, only tenant 1 is safe there.
-func inAsterisk(tenant extensions.Tenant) bool { return tenant.Number == 1 }
+// markProvisioningError records a failure even when the client has gone, so an
+// extension is not left looking active.
+func (s *Server) markProvisioningError(ctx context.Context, tenantID, extensionID string) {
+	if err := s.extensions.SetProvisioningState(context.WithoutCancel(ctx), tenantID, extensionID, "error"); err != nil {
+		s.log.Warn("record extension provisioning error failed", zap.String("extension_id", extensionID), zap.Error(err))
+	}
+}
 
 func (s *Server) projectExtension(ctx context.Context, tenant extensions.Tenant, extensionID string) error {
 	if s.realtimeProjector == nil || s.secretBox == nil {
 		return errors.New("extension provisioning is not configured")
 	}
-	if !inAsterisk(tenant) {
+	if !s.inAsterisk(tenant) {
 		return errors.New("this tenant is not provisioned in Asterisk")
 	}
 	data, err := s.extensions.ProvisioningData(ctx, tenant.ID, extensionID)
@@ -249,7 +259,7 @@ func (s *Server) projectExtension(ctx context.Context, tenant extensions.Tenant,
 			password[i] = 0
 		}
 	}()
-	phoneContext := s.cfg.AsteriskRealtime.PJSIPContext
+	phoneContext := s.phoneContext(tenant)
 	existing, err := s.extensions.GetDialplanRoute(ctx, tenant.ID, phoneContext, data.Extension)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) && !missingDialplanTable(err) {
 		return err
@@ -267,6 +277,15 @@ func (s *Server) projectExtension(ctx context.Context, tenant extensions.Tenant,
 		}
 	} else if err := s.extensions.SaveDefaultDialplan(ctx, tenant.ID, phoneContext, data.Extension, data.EndpointID); err != nil && !missingDialplanTable(err) {
 		return err
+	}
+	// Another tenant's phone only works once Asterisk has loaded its contexts.
+	if tenant.Number != 1 {
+		if err := s.publishTenantRoutes(ctx, tenant.ID); err != nil {
+			return err
+		}
+		if err := s.syncContexts(ctx); err != nil {
+			return err
+		}
 	}
 	return s.extensions.SetProvisioningState(ctx, tenant.ID, extensionID, "active")
 }

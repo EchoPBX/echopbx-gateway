@@ -52,8 +52,31 @@ psql -v ON_ERROR_STOP=1 -d echopbx -f db/migrations/012_tenants.sql
 It moves existing data into tenant 1 (`Default`) and makes existing owners
 platform admins.
 
-Only tenant 1 is written to Asterisk for now. Other tenants' extensions and
-dialplan routes stay pending until Asterisk contexts are per tenant.
+By default only tenant 1 is written to Asterisk; other tenants' extensions and
+dialplan routes stay pending.
+
+### Tenant contexts
+
+`ASTERISK_TENANT_CONTEXTS=true` (YAML `asterisk_realtime.tenant_contexts`) puts
+every tenant in Asterisk. Tenant 1 keeps the configured PJSIP context; tenant N
+uses `echopbx-tNNN-internal`. EchoPBX owns the `ast_config` rows of
+`echopbx_dialplan.conf` and reloads `pbx_config.so` over ARI when contexts
+change. Configure Asterisk first:
+
+- `extconfig.conf`: map `echopbx_dialplan.conf` to the `ast_config` table of the
+  Realtime database, in `[settings]`:
+  `echopbx_dialplan.conf => odbc,<res_odbc id>,ast_config`.
+- `extensions.conf`: add `#tryinclude echopbx_dialplan.conf`. Keep the
+  configured PJSIP context declared here, and declare no other context EchoPBX
+  manages.
+- The Realtime role needs SELECT, INSERT and DELETE on `ast_config`, and USAGE
+  on `ast_config_id_seq`.
+- The ARI user must not be read-only, or every reload is refused.
+
+Extensions of tenants 2+ that are pending need "Retry provisioning" once; that
+also publishes the tenant's stored routes. Turning the flag off again does not
+remove anything from Asterisk: delete the other tenants' extensions and routes
+while it is still on.
 
 ## Keycloak sign-in
 

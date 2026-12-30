@@ -47,6 +47,15 @@ func (f *fakeProjector) DeleteDialplan(_ context.Context, c, e string) error {
 	return nil
 }
 
+func (f *fakeProjector) SyncContexts(context.Context, []string) error {
+	f.writes = append(f.writes, "sync contexts")
+	return nil
+}
+func (f *fakeProjector) DeleteTenantDialplan(_ context.Context, n int) error {
+	f.writes = append(f.writes, fmt.Sprintf("delete tenant %d", n))
+	return nil
+}
+
 type person struct{ id, email, session string }
 
 // tenantWorld is a gateway over a real database with tenant A (number 1) and
