@@ -86,7 +86,7 @@ func (r *Repository) CreateInvite(ctx context.Context, email, createdBy string, 
 
 // InviteByToken returns a pending invite, or ErrInviteInvalid.
 func (r *Repository) InviteByToken(ctx context.Context, token string) (Invite, error) {
-	rows, err := r.db.QueryContext(ctx, `SELECT i.id::text,i.email,i.expires_at,EXISTS(SELECT 1 FROM users u WHERE lower(u.email)=i.email),t.id::text,t.name,g.role FROM invites i JOIN invite_tenants g ON g.invite_id=i.id JOIN tenants t ON t.id=g.tenant_id WHERE i.token_hash=$1 AND i.accepted_at IS NULL AND i.expires_at>now() ORDER BY t.number`, inviteHash(token))
+	rows, err := r.db.QueryContext(ctx, `SELECT i.id::text,i.email,i.expires_at,EXISTS(SELECT 1 FROM users u WHERE lower(u.email)=i.email),t.id::text,t.name,g.role FROM invites i JOIN invite_tenants g ON g.invite_id=i.id JOIN tenants t ON t.id=g.tenant_id WHERE i.token_hash=$1 AND i.accepted_at IS NULL AND i.expires_at>now() AND `+inviterMayGrant+` ORDER BY t.number`, inviteHash(token))
 	if err != nil {
 		return Invite{}, err
 	}
@@ -110,7 +110,7 @@ func (r *Repository) InviteByToken(ctx context.Context, token string) (Invite, e
 
 // ListInvites returns the pending invites into a tenant.
 func (r *Repository) ListInvites(ctx context.Context, tenantID string) ([]Invite, error) {
-	rows, err := r.db.QueryContext(ctx, `SELECT i.id::text,i.email,i.expires_at,g.role FROM invites i JOIN invite_tenants g ON g.invite_id=i.id WHERE g.tenant_id=$1::uuid AND i.accepted_at IS NULL AND i.expires_at>now() ORDER BY i.created_at,i.id`, tenantID)
+	rows, err := r.db.QueryContext(ctx, `SELECT i.id::text,i.email,i.expires_at,g.role FROM invites i JOIN invite_tenants g ON g.invite_id=i.id WHERE g.tenant_id=$1::uuid AND i.accepted_at IS NULL AND i.expires_at>now() AND `+inviterMayGrant+` ORDER BY i.created_at,i.id`, tenantID)
 	if err != nil {
 		return nil, err
 	}
@@ -235,14 +235,19 @@ func lockInvite(ctx context.Context, tx *sql.Tx, token string) (id, email string
 }
 
 func consumeInvite(ctx context.Context, tx *sql.Tx, inviteID, userID string) error {
+	// Member changes in these tenants wait, so the sender's rights hold until commit.
+	if _, err := tx.ExecContext(ctx, `SELECT 1 FROM tenants WHERE id IN (SELECT tenant_id FROM invite_tenants WHERE invite_id=$1::uuid) ORDER BY id FOR NO KEY UPDATE`, inviteID); err != nil {
+		return err
+	}
+	const valid = `FROM invite_tenants g JOIN invites i ON i.id=g.invite_id WHERE i.id=$1::uuid AND ` + inviterMayGrant
 	var granted bool
-	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM invite_tenants WHERE invite_id=$1::uuid)`, inviteID).Scan(&granted); err != nil {
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 `+valid+`)`, inviteID).Scan(&granted); err != nil {
 		return err
 	}
 	if !granted {
 		return ErrInviteInvalid
 	}
-	if _, err := tx.ExecContext(ctx, `INSERT INTO tenant_memberships(tenant_id,user_id,role) SELECT tenant_id,$2::uuid,role FROM invite_tenants WHERE invite_id=$1::uuid ON CONFLICT(tenant_id,user_id) DO NOTHING`, inviteID, userID); err != nil {
+	if _, err := tx.ExecContext(ctx, `INSERT INTO tenant_memberships(tenant_id,user_id,role) SELECT g.tenant_id,$2::uuid,g.role `+valid+` ON CONFLICT(tenant_id,user_id) DO NOTHING`, inviteID, userID); err != nil {
 		return err
 	}
 	_, err := tx.ExecContext(ctx, `UPDATE invites SET accepted_at=now() WHERE id=$1::uuid`, inviteID)

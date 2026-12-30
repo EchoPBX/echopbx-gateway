@@ -70,10 +70,19 @@ func (r *Repository) changeMember(ctx context.Context, tenantID, userID, role, a
 	if err = MayGrant(actorRole, current, role); err != nil {
 		return err
 	}
+	if role != "" && role != current {
+		if err = checkHoldsRole(ctx, tx, tenantID, actorRole, role); err != nil {
+			return err
+		}
+	}
 	if err = keepsAdministrators(ctx, tx, tenantID, current, role); err != nil {
 		return err
 	}
 	if role == "" {
+		// An invite still pending for this address would let them back in.
+		if _, err = tx.ExecContext(ctx, `DELETE FROM invite_tenants g USING invites i, users u WHERE g.invite_id=i.id AND g.tenant_id=$1::uuid AND u.id=$2::uuid AND i.accepted_at IS NULL AND lower(i.email)=lower(u.email)`, tenantID, userID); err != nil {
+			return err
+		}
 		if _, err = tx.ExecContext(ctx, `DELETE FROM contacts WHERE tenant_id=$1::uuid AND user_id=$2::uuid`, tenantID, userID); err != nil {
 			return err
 		}

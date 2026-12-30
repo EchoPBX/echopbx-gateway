@@ -35,6 +35,9 @@ each. Platform admins manage tenants and accounts under `/v1/platform/*`, and
 act as owner in every tenant. Requests name their tenant with the
 `X-EchoPBX-Tenant` header (`?tenant=` for the softphone WebSocket). People join
 through invite links, which work once and expire after 7 days.
+An invite lapses if its sender loses the right to send it, and removing a member
+withdraws the invites pending for their address. Only owners and admins can give
+out permissions they do not hold themselves.
 
 **Before deploying this gateway, apply `db/migrations/012_tenants.sql`.** It does
 not work against the older schema. Back up the EchoPBX application database

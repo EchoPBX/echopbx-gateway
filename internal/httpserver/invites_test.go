@@ -89,7 +89,7 @@ func TestTenantInvites(t *testing.T) {
 func TestOnlyAdministratorsHandleAdministrators(t *testing.T) {
 	w := newTenantWorld(t)
 	w.exec(`INSERT INTO roles(tenant_id,name,description) VALUES($1,'hr','x')`, w.a)
-	w.exec(`INSERT INTO role_permissions(tenant_id,role_name,permission) VALUES($1,'hr','users.manage')`, w.a)
+	w.exec(`INSERT INTO role_permissions(tenant_id,role_name,permission) SELECT $1::uuid,'hr',unnest(ARRAY['users.manage','calls.register_extension','calls.make_call','calls.history.view'])`, w.a)
 	hr := w.person("hr@example.test", w.a, "hr")
 	admin := w.person("admin@example.test", w.a, "admin")
 	carol := w.person("carol@example.test", w.a, "agent")

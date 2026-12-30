@@ -259,7 +259,7 @@ func TestInviteSingleUseAndExpiry(t *testing.T) {
 	d := newTestDB(t).migrate()
 	ctx := context.Background()
 	a, beta := d.defaultTenantID(), d.tenant("Beta")
-	admin := d.user("admin@example.test", "owner")
+	admin := d.sender()
 	grants := []InviteGrant{{TenantID: a, Role: "agent"}, {TenantID: beta.ID, Role: "admin"}}
 
 	invite, token, err := d.repo.CreateInvite(ctx, " New@Example.Test ", admin, grants)
@@ -345,7 +345,7 @@ func TestConcurrentAcceptUsesAnInviteOnce(t *testing.T) {
 	d := newTestDB(t).migrate()
 	ctx := context.Background()
 	user := d.user("a@example.test", "agent")
-	_, token, err := d.repo.CreateInvite(ctx, "a@example.test", "", []InviteGrant{{TenantID: d.defaultTenantID(), Role: "agent"}})
+	_, token, err := d.repo.CreateInvite(ctx, "a@example.test", d.sender(), []InviteGrant{{TenantID: d.defaultTenantID(), Role: "agent"}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -373,6 +373,7 @@ func TestInviteEmailMustMatch(t *testing.T) {
 	invited := d.user("Invited@Example.test", "agent")
 	other := d.user("other@example.test", "agent")
 	d.member(a, invited, "owner")
+	mustExec(t, d.migrator, `UPDATE users SET platform_admin=TRUE WHERE id=$1`, other)
 	_, token, err := d.repo.CreateInvite(ctx, "invited@example.test", other, []InviteGrant{{TenantID: a, Role: "agent"}, {TenantID: b, Role: "supervisor"}})
 	if err != nil {
 		t.Fatal(err)
@@ -418,7 +419,7 @@ func TestInviteGrantsAndDeletion(t *testing.T) {
 		t.Errorf("bad email: %v", err)
 	}
 
-	invite, token, err := d.repo.CreateInvite(ctx, "x@example.test", "", []InviteGrant{{TenantID: a, Role: "agent"}, {TenantID: b, Role: "agent"}})
+	invite, token, err := d.repo.CreateInvite(ctx, "x@example.test", d.sender(), []InviteGrant{{TenantID: a, Role: "agent"}, {TenantID: b, Role: "agent"}})
 	if err != nil {
 		t.Fatal(err)
 	}

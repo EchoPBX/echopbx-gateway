@@ -47,3 +47,9 @@ func mustExec(t *testing.T, db *sql.DB, query string, args ...any) {
 		t.Fatalf("%s: %v", query, err)
 	}
 }
+
+// sender is an account that may invite anyone into any tenant.
+func (d *testDB) sender() string {
+	d.t.Helper()
+	return d.value(`INSERT INTO users(email,display_name,password_hash,platform_admin) VALUES('sender@example.test','Sender','!',TRUE) RETURNING id::text`)
+}

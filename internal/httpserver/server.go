@@ -384,7 +384,7 @@ func (s *Server) writeMemberError(w http.ResponseWriter, r *http.Request, err er
 		http.NotFound(w, r)
 	case errors.Is(err, extensions.ErrRoleUnknown):
 		http.Error(w, err.Error(), http.StatusBadRequest)
-	case errors.Is(err, extensions.ErrOwnerOnly), errors.Is(err, extensions.ErrAdminOnly):
+	case errors.Is(err, extensions.ErrOwnerOnly), errors.Is(err, extensions.ErrAdminOnly), errors.Is(err, extensions.ErrPermissionNotHeld):
 		http.Error(w, err.Error(), http.StatusForbidden)
 	case errors.Is(err, extensions.ErrLastOwner):
 		http.Error(w, err.Error(), http.StatusConflict)
@@ -439,6 +439,11 @@ func (s *Server) saveRole(w http.ResponseWriter, r *http.Request, name string, c
 			http.Error(w, "unknown permission", http.StatusBadRequest)
 			return
 		}
+	}
+	tc := requestTenant(r)
+	if err := s.extensions.CheckPermissionGrant(r.Context(), tc.Tenant.ID, tc.Role, body.Permissions); err != nil {
+		s.writeMemberError(w, r, err)
+		return
 	}
 	var err error
 	if create {

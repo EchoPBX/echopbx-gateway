@@ -47,8 +47,8 @@ func (s *Server) createTenantInvite(w http.ResponseWriter, r *http.Request) {
 	}
 	tc := requestTenant(r)
 	role := strings.TrimSpace(input.Role)
-	if err := extensions.MayGrant(tc.Role, role); err != nil {
-		http.Error(w, err.Error(), http.StatusForbidden)
+	if err := s.extensions.CheckRoleGrant(r.Context(), tc.Tenant.ID, tc.Role, role); err != nil {
+		s.writeMemberError(w, r, err)
 		return
 	}
 	s.createInvite(w, r, input.Email, []extensions.InviteGrant{{TenantID: tc.Tenant.ID, Role: role}})

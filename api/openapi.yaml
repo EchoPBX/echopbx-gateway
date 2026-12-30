@@ -110,7 +110,7 @@ paths:
       responses:
         '204': { description: Role created }
         '400': { description: Invalid role or permission }
-        '403': { description: system.roles.manage required }
+        '403': { description: 'system.roles.manage required; only owners and admins grant permissions they do not hold' }
   /v1/roles/assignable:
     get:
       summary: List role names available for user assignment
@@ -131,7 +131,7 @@ paths:
             schema: { type: object, required: [permissions], properties: { name: { type: string }, description: { type: string }, permissions: { type: array, items: { type: string } } } }
       responses:
         '204': { description: Role updated }
-        '403': { description: system.roles.manage required }
+        '403': { description: 'system.roles.manage required; only owners and admins grant permissions they do not hold' }
         '404': { description: Custom role not found or system role is read-only }
     delete:
       summary: Delete an unassigned custom role
@@ -254,7 +254,7 @@ paths:
       responses:
         '204': { description: User role updated }
         '400': { description: Invalid or unknown role }
-        '403': { description: 'users.manage required; only owners change the owner role, only owners and admins change the admin role' }
+        '403': { description: 'users.manage required; only owners change the owner role, only owners and admins change the admin role, others give only roles within their own permissions' }
         '404': { description: Not a member of the tenant }
         '409': { description: The last owner or admin cannot be demoted }
   /v1/extensions:
@@ -492,7 +492,7 @@ paths:
       responses:
         '201': { description: "{id,email,expiresAt,token}; the token is shown once" }
         '400': { description: Invalid email or role }
-        '403': { description: users.manage required; only owners invite owners, only owners and admins invite admins }
+        '403': { description: users.manage required; only owners invite owners, only owners and admins invite admins, others only roles within their own permissions }
   /v1/invites/{id}:
     parameters:
       - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
