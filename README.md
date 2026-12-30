@@ -139,6 +139,54 @@ Asterisk.
 
 The generated dialplan has not yet been run on an Asterisk or a GXW4108.
 
+## Calls between tenants
+
+**Apply `db/migrations/015_tenant_links.sql` as `echopbx_migrator` or a
+superuser, after backing up, before starting this gateway.** Without it,
+provisioning extensions and deleting extensions or tenants fail.
+
+Two tenants that both agree can call each other's chosen extensions by dialling
+`*<tenant number>*<extension>`, for example `*12*101`. The tenant number has no
+leading zeros. It needs `ASTERISK_TENANT_CONTEXTS=true`; with the flag off,
+links can still be revoked, but not requested, accepted or changed.
+
+An administrator of one tenant asks another by its number, and an administrator
+of that tenant accepts. Each side then chooses which of its own extensions the
+other may call; none by default. Either side can revoke. Calls in progress
+finish.
+
+| Route | Who | Result |
+|---|---|---|
+| `GET /v1/tenant-links` | owner or admin, platform admin | the tenant's links |
+| `POST /v1/tenant-links` `{"tenantNumber":12}` | own administrator | 201 with the link; 400, 404, 409 |
+| `POST /v1/tenant-links/{id}/accept` | own administrator of the tenant asked | 204; 403, 409 |
+| `DELETE /v1/tenant-links/{id}` | pending: own administrator (cancel or reject); accepted or revoked: own administrator or platform admin | 204; 502 |
+| `PUT /v1/tenant-links/{id}/extensions` `{"extensionIds":[]}` | own administrator | 204; 400, 409, 502 |
+
+An "own administrator" holds the `owner` or `admin` role in a membership of that
+tenant. Being a platform admin is not enough, and custom roles do not count. A
+tenant that is not one of the two gets 404.
+
+- Every extension of the calling tenant, on either device, may dial what the
+  other side chose. There is no choice per caller.
+- A call rings the chosen extension's switched-on devices for 30 seconds. Its
+  tenant's dialplan route for that number is not run, and phone forwarding is
+  ignored. With no device on, the number does not exist. The called phone shows
+  `*<caller tenant>*<caller extension>`, which can be called back only if that
+  extension is chosen in the other direction.
+- Nobody can be blind-transferred into a link, and trunk calls cannot use it.
+- **Not prevented:** a person on a phone can still join two of their own calls
+  by attended transfer or a three-way call, connecting a linked tenant to a
+  third tenant or an outside caller.
+- A revocation that cannot be written to Asterisk answers 502 and leaves the
+  link listed as `revoked`, with calls possibly still going through. Repeat the
+  request; the gateway also finishes it at startup.
+- Deleting an extension or a tenant removes it from other tenants' dialplans
+  first, and is refused if that cannot be done.
+- Patterns starting `_*` in a phone context are reserved.
+
+The generated dialplan has not yet been run on an Asterisk.
+
 ## Keycloak sign-in
 
 The console uses a server-side OIDC authorization-code flow with PKCE S256. The
