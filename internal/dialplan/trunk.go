@@ -3,6 +3,7 @@ package dialplan
 import (
 	"errors"
 	"fmt"
+	"reflect"
 	"regexp"
 	"strconv"
 	"strings"
@@ -26,6 +27,8 @@ var (
 	// copiedPattern is what a destination step may carry into an inbound
 	// context. It leaves out $, so nothing copied is evaluated by Asterisk.
 	copiedPattern = regexp.MustCompile(`^[A-Za-z0-9_./,@'+*#& -]*$`)
+	// callerCheck reads the caller named by an outbound allow-list step.
+	callerCheck = regexp.MustCompile(`^\$\["\$\{CHANNEL\(endpoint\)\}" = "([^"]+)"\]\?[0-9]+$`)
 )
 
 // InboundContext is the context where a tenant's GXW4108 lines deliver incoming calls.
@@ -156,4 +159,97 @@ func OutboundApps(lines, callers []string) ([]Application, error) {
 	add("Congestion", "")
 	add("Hangup", "")
 	return apps, nil
+}
+
+// GeneratedTarget reports whether EchoPBX may write generated rows to an
+// extension: a line's own inbound context, or the outbound pattern in an
+// EchoPBX context. Nothing else may receive generated rows.
+func GeneratedTarget(contextName, extension string) error {
+	if IsInboundContext(contextName) && lineUserPattern.MatchString(extension) {
+		return nil
+	}
+	if ValidContext(contextName) && strings.HasPrefix(contextName, "echopbx-") && extension == OutboundExtension {
+		return nil
+	}
+	return invalid("generated rows belong only to a line's inbound context or the outbound pattern")
+}
+
+// VerifyGenerated reports whether apps is exactly what this file's generators
+// produce for the target. Realtime writes of generated rows rely on it, so no
+// other code can put rows there.
+func VerifyGenerated(contextName, extension string, apps []Application) error {
+	if err := GeneratedTarget(contextName, extension); err != nil {
+		return err
+	}
+	for i, app := range apps {
+		if app.Priority != i+1 {
+			return invalid("generated priorities must be continuous from 1")
+		}
+	}
+	if IsInboundContext(contextName) {
+		return verifyInbound(extension, apps)
+	}
+	return verifyOutbound(apps)
+}
+
+func verifyInbound(line string, apps []Application) error {
+	if len(apps) < 2 {
+		return invalid("a line's inbound rows need at least a Set and a Hangup")
+	}
+	if apps[0].App != "Set" || apps[0].AppData != "GROUP("+LineGroup+")="+line {
+		return invalid("a line's inbound rows must start by marking the line busy")
+	}
+	if last := apps[len(apps)-1]; last.App != "Hangup" || last.AppData != "" {
+		return invalid("a line's inbound rows must end by hanging up")
+	}
+	for _, app := range apps[1 : len(apps)-1] {
+		switch app.App {
+		case "Dial":
+			// lineDial adds ",i" and a timeout; rebuilding it must give the same row.
+			if !strings.HasSuffix(app.AppData, ",i") {
+				return invalid("a line's Dial must use the i option")
+			}
+			rewritten, err := lineDial(strings.TrimSuffix(app.AppData, ",i"))
+			if err != nil || rewritten != app.AppData {
+				return invalid("a line's Dial does not match the generator")
+			}
+		case "Answer", "Playback", "Wait", "NoOp", "Hangup":
+			if !copiedPattern.MatchString(app.AppData) {
+				return invalid("a line's inbound row has unsupported characters")
+			}
+		case "Goto":
+			return ErrLineGoto
+		default:
+			return invalid("a line cannot run the application " + app.App)
+		}
+	}
+	return nil
+}
+
+// verifyOutbound regenerates the outbound pattern from the lines and callers
+// its rows name, and requires an exact match.
+func verifyOutbound(apps []Application) error {
+	const lineSet = "GROUP(" + LineGroup + ")="
+	var lines, callers []string
+	for _, app := range apps {
+		if app.App == "Set" && strings.HasPrefix(app.AppData, lineSet) && app.AppData != lineSet+"none" {
+			lines = append(lines, strings.TrimPrefix(app.AppData, lineSet))
+		}
+		if app.App == "GotoIf" {
+			if m := callerCheck.FindStringSubmatch(app.AppData); m != nil {
+				callers = append(callers, m[1])
+			}
+		}
+	}
+	want, err := OutboundApps(lines, callers)
+	if err != nil {
+		return err
+	}
+	if len(want) == 0 && len(apps) == 0 {
+		return nil
+	}
+	if !reflect.DeepEqual(want, apps) {
+		return invalid("outbound rows do not match the generator")
+	}
+	return nil
 }

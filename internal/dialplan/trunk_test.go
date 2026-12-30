@@ -3,6 +3,7 @@ package dialplan
 import (
 	"errors"
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -222,4 +223,95 @@ func TestInboundAppsRefusesUnsafeSteps(t *testing.T) {
 	if _, err := InboundApps("x&PJSIP/y", nil); err == nil {
 		t.Fatal("unsafe line name was accepted")
 	}
+}
+
+func TestVerifyGeneratedAcceptsGeneratorOutput(t *testing.T) {
+	inbound, err := InboundApps(lineA, numbered([2]string{"Answer", ""}, [2]string{"Dial", "PJSIP/echopbx_2001&PJSIP/echopbx_2001_sip,20"}, [2]string{"Hangup", ""}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := VerifyGenerated("echopbx-t001-inbound", lineA, inbound); err != nil {
+		t.Fatalf("inbound: %v", err)
+	}
+	empty, err := InboundApps(lineA, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := VerifyGenerated("echopbx-t001-inbound", lineA, empty); err != nil {
+		t.Fatalf("empty destination: %v", err)
+	}
+	outbound, err := OutboundApps([]string{lineA, lineB}, []string{"echopbx_2001", "echopbx_t001_2002_sip"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := VerifyGenerated("echopbx-internal", OutboundExtension, outbound); err != nil {
+		t.Fatalf("outbound: %v", err)
+	}
+	if err := VerifyGenerated("echopbx-internal", OutboundExtension, nil); err != nil {
+		t.Fatalf("no lines or callers: %v", err)
+	}
+}
+
+func TestVerifyGeneratedRefusesHandWrittenOrEditedRows(t *testing.T) {
+	inbound, err := InboundApps(lineA, numbered([2]string{"Answer", ""}, [2]string{"Dial", "PJSIP/echopbx_2001"}, [2]string{"Hangup", ""}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	outbound, err := OutboundApps([]string{lineA}, []string{"echopbx_2001"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	editedDial := append([]Application(nil), inbound...)
+	editedDial[2].AppData = "PJSIP/echopbx_2001,30,i&PJSIP/8000000002"
+	noOption := append([]Application(nil), inbound...)
+	noOption[2].AppData = "PJSIP/echopbx_2001,30"
+	withGoto := append([]Application(nil), inbound...)
+	withGoto = append(withGoto[:len(withGoto)-1], Application{Priority: 3, App: "Goto", AppData: "echopbx-internal,2001,1"}, Application{Priority: 4, App: "Hangup"})
+	trunkDial := append([]Application(nil), inbound...)
+	trunkDial[2].AppData = "PJSIP/8000000002,30,i"
+	wrongLine := append([]Application(nil), inbound...)
+	wrongLine[0].AppData = "GROUP(echopbx-line)=" + lineB
+	gap := append([]Application(nil), inbound...)
+	gap[2].Priority = 5
+	cases := []struct {
+		name, context, extension string
+		apps                     []Application
+	}{
+		{"edited dial target", "echopbx-t001-inbound", lineA, editedDial},
+		{"dial without the i option", "echopbx-t001-inbound", lineA, noOption},
+		{"goto added", "echopbx-t001-inbound", lineA, withGoto},
+		{"dial to a trunk", "echopbx-t001-inbound", lineA, trunkDial},
+		{"set for another line", "echopbx-t001-inbound", lineA, wrongLine},
+		{"priority gap", "echopbx-t001-inbound", lineA, gap},
+		{"inbound rows under another line", "echopbx-t001-inbound", lineB, inbound},
+		{"outbound with an extra row", "echopbx-internal", OutboundExtension, append(append([]Application(nil), outbound...), Application{Priority: len(outbound) + 1, App: "NoOp", AppData: "x"})},
+		{"outbound with a line removed", "echopbx-internal", OutboundExtension, outbound[:len(outbound)-1]},
+		{"outbound with a caller that is not an endpoint", "echopbx-internal", OutboundExtension, replaceAppData(outbound, "echopbx_2001", "x&PJSIP/y")},
+		{"outbound with a caller smuggled into the check", "echopbx-internal", OutboundExtension, replaceAppData(outbound, "echopbx_2001", "echopbx_2001\"]?9 Set(x=1")},
+		{"outbound with a Dial to a trunk", "echopbx-internal", OutboundExtension, replaceAppData(outbound, "PJSIP/${ECHOPBX_N}@"+lineA+",60,i", "PJSIP/${ECHOPBX_N}@"+lineA+",60,i&PJSIP/x")},
+		{"inbound rows in the phone context", "echopbx-internal", lineA, inbound},
+		{"reserved pattern elsewhere", "echopbx-internal", "_9X.", outbound},
+		{"outbound in a non-echopbx context", "internal", OutboundExtension, outbound},
+	}
+	for _, tc := range cases {
+		if err := VerifyGenerated(tc.context, tc.extension, tc.apps); err == nil {
+			t.Errorf("%s: expected refusal", tc.name)
+		}
+	}
+	if err := GeneratedTarget("echopbx-t001-inbound", "2001"); err == nil {
+		t.Error("a non-line extension must not be a generated target")
+	}
+	if err := GeneratedTarget("echopbx-t002-inbound", lineA); err != nil {
+		t.Errorf("tenant 2 inbound is a valid generated target: %v", err)
+	}
+}
+
+func replaceAppData(apps []Application, from, to string) []Application {
+	out := append([]Application(nil), apps...)
+	for i := range out {
+		if strings.Contains(out[i].AppData, from) {
+			out[i].AppData = strings.Replace(out[i].AppData, from, to, 1)
+		}
+	}
+	return out
 }
