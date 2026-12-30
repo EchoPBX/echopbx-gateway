@@ -284,6 +284,55 @@ paths:
         '403': { description: extensions.manage required }
         '409': { description: Extension number already exists }
         '503': { description: Credential encryption key is not configured }
+  /v1/extensions/{extensionID}:
+    patch:
+      summary: Rename an extension or switch its devices
+      description: Extension objects carry softphoneEnabled and externalSipEnabled. Repeating the request applies the switches to Asterisk again.
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      parameters:
+        - { name: extensionID, in: path, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              minProperties: 1
+              properties:
+                name: { type: string, maxLength: 100 }
+                softphoneEnabled: { type: boolean }
+                externalSipEnabled: { type: boolean }
+      responses:
+        '200': { description: The updated extension }
+        '400': { description: Invalid request }
+        '403': { description: extensions.manage required }
+        '404': { description: Extension not found }
+        '502': { description: Saved, but Asterisk could not be updated; retry }
+        '503': { description: Credential encryption key is not configured }
+  /v1/extensions/{extensionID}/sip-account:
+    post:
+      summary: Generate a new password for the external SIP account
+      description: For extensions.manage, or a user assigned to the extension with calls.register_extension. The password is returned only by this response.
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      parameters:
+        - { name: extensionID, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '200':
+          description: The account
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  server: { type: string }
+                  username: { type: string }
+                  password: { type: string }
+                  transport: { type: string, enum: [udp, tcp, tls] }
+        '403': { description: Not permitted for this extension, or insecure transport }
+        '404': { description: Extension not found }
+        '409': { description: The account is off, or the tenant is not in Asterisk }
+        '502': { description: Asterisk could not be updated; no new password }
+        '503': { description: Realtime, encryption key or SIP address is not configured }
   /v1/extensions/{extensionID}/provision:
     post:
       summary: Retry PJSIP Realtime provisioning for an internal extension

@@ -262,7 +262,7 @@ func (s *Server) saveDialplanRoute(w http.ResponseWriter, r *http.Request) {
 	}
 	published := false
 	if s.realtimeProjector != nil && s.inAsterisk(tenant) {
-		if err := s.publishDialplan(r.Context(), saved); err != nil {
+		if err := s.publishDialplan(r.Context(), tenant.ID, saved); err != nil {
 			s.restoreDialplanRoute(r.Context(), tenant, contextName, extension, previous, missing)
 			s.log.Warn("publish dialplan route failed", zap.String("context", contextName), zap.String("extension", extension), zap.Error(err))
 			http.Error(w, "unable to publish the route to Asterisk", http.StatusBadGateway)
@@ -515,8 +515,16 @@ func importAsteriskGroup(group asteriskGroup) ([]dialplan.Step, string, bool) {
 	return steps, "", true
 }
 
-func (s *Server) publishDialplan(ctx context.Context, route dialplan.Route) error {
+// publishDialplan writes a route, ringing every device of each extension it
+// dials.
+func (s *Server) publishDialplan(ctx context.Context, tenantID string, route dialplan.Route) error {
 	apps, err := dialplan.Compile(route)
+	if err != nil {
+		return err
+	}
+	apps, err = dialplan.Expand(apps, func(endpointID string) (bool, bool, error) {
+		return s.extensions.EndpointDevices(ctx, tenantID, endpointID)
+	})
 	if err != nil {
 		return err
 	}
@@ -579,7 +587,7 @@ func (s *Server) retireExtensionRoute(ctx context.Context, tenant extensions.Ten
 			continue
 		}
 		if s.inAsterisk(tenant) {
-			err = s.publishDialplan(ctx, saved)
+			err = s.publishDialplan(ctx, tenant.ID, saved)
 		} else {
 			// Nothing is published with tenant contexts off, and removing the
 			// endpoint left this route with a gap.

@@ -35,6 +35,10 @@ func (f *fakeProjector) RemoveEndpoint(_ context.Context, id string) error {
 	f.writes = append(f.writes, "remove "+id)
 	return nil
 }
+func (f *fakeProjector) RemoveDevice(_ context.Context, id string) error {
+	f.writes = append(f.writes, "remove device "+id)
+	return nil
+}
 func (f *fakeProjector) ListDialplan(context.Context) ([]asteriskrealtime.DialplanRule, error) {
 	return f.rules, nil
 }

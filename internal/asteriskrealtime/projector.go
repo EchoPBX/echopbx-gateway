@@ -31,6 +31,11 @@ type Endpoint struct {
 	// provisioning uses it once EchoPBX, rather than this projector, owns the
 	// route for that number.
 	SkipDialplan bool
+	// External is a plain SIP phone rather than the browser softphone.
+	External bool
+	// RouteTarget is the endpoint id the default route rings when it differs
+	// from ID: a route names the extension, not one of its devices.
+	RouteTarget string
 }
 
 type DialplanRule struct {
@@ -102,7 +107,7 @@ func (p *Projector) ValidateSchema(ctx context.Context) error {
 	const query = `SELECT
 		(SELECT count(*) FROM (SELECT id, max_contacts, remove_existing FROM ps_aors LIMIT 0) AS aor_schema),
 		(SELECT count(*) FROM (SELECT id, auth_type, username, password FROM ps_auths LIMIT 0) AS auth_schema),
-		(SELECT count(*) FROM (SELECT id, transport, aors, auth, context, disallow, allow, direct_media, webrtc, dtls_auto_generate_cert, set_var FROM ps_endpoints LIMIT 0) AS endpoint_schema),
+		(SELECT count(*) FROM (SELECT id, transport, aors, auth, context, disallow, allow, direct_media, webrtc, dtls_auto_generate_cert, set_var, rtp_symmetric, force_rport, rewrite_contact FROM ps_endpoints LIMIT 0) AS endpoint_schema),
 		(SELECT count(*) FROM (SELECT id, context, exten, priority, app, appdata FROM extensions LIMIT 0) AS dialplan_schema),
 		has_table_privilege(current_user, 'ps_aors', 'SELECT') AND has_table_privilege(current_user, 'ps_aors', 'INSERT') AND has_table_privilege(current_user, 'ps_aors', 'UPDATE') AND has_table_privilege(current_user, 'ps_aors', 'DELETE'),
 		has_table_privilege(current_user, 'ps_auths', 'SELECT') AND has_table_privilege(current_user, 'ps_auths', 'INSERT') AND has_table_privilege(current_user, 'ps_auths', 'UPDATE') AND has_table_privilege(current_user, 'ps_auths', 'DELETE'),
@@ -163,7 +168,7 @@ type DialplanPriority struct {
 var publishedApp = map[string]struct{}{
 	"Answer": {}, "Dial": {}, "Playback": {}, "Wait": {}, "Hangup": {}, "Goto": {}, "NoOp": {},
 }
-var publishedAppData = regexp.MustCompile(`^[A-Za-z0-9_./,@'+*# -]{0,120}$`)
+var publishedAppData = regexp.MustCompile(`^[A-Za-z0-9_./,@'+*#& -]{0,120}$`)
 
 // ReplaceDialplan replaces every priority for one EchoPBX-owned number.
 // An empty list removes the route. Applications outside the editor's set are refused.
@@ -178,7 +183,8 @@ func (p *Projector) ReplaceDialplan(ctx context.Context, contextName, extension 
 		if priority.Priority != i+1 {
 			return errors.New("dialplan priorities must be continuous from 1")
 		}
-		if _, ok := publishedApp[priority.App]; !ok || !publishedAppData.MatchString(priority.AppData) {
+		// & joins Dial targets; nothing else EchoPBX publishes needs it.
+		if _, ok := publishedApp[priority.App]; !ok || !publishedAppData.MatchString(priority.AppData) || (priority.App != "Dial" && strings.Contains(priority.AppData, "&")) {
 			return errors.New("refusing to publish an unsupported dialplan application")
 		}
 	}
@@ -269,24 +275,27 @@ func (p *Projector) ProvisionEndpoint(ctx context.Context, endpoint Endpoint) er
 	if err = ensureSingleRow(result); err != nil {
 		return err
 	}
-	const endpointColumns = `(id, transport, aors, auth, context, disallow, allow, direct_media, webrtc, dtls_auto_generate_cert, set_var)`
+	const endpointColumns = `(id, transport, aors, auth, context, disallow, allow, direct_media, webrtc, dtls_auto_generate_cert, set_var`
 	// Keep EchoPBX WebRTC endpoints on G.711 for interoperability with common
 	// SIP phones/trunks. Asterisk can pass Opus through but this deployment has
 	// no Opus<->G.711 transcoder, so an Opus-only negotiation drops the bridge.
-	const endpointValues = `VALUES ($1, $2, $1, $1, $3, 'all', 'alaw,ulaw', 'no', 'yes', 'yes', $4)`
-	if endpointExists {
-		result, err = tx.ExecContext(ctx, `
-			INSERT INTO ps_endpoints `+endpointColumns+`
-			`+endpointValues+`
-			ON CONFLICT (id) DO UPDATE SET
-				transport=EXCLUDED.transport, aors=EXCLUDED.aors, auth=EXCLUDED.auth,
+	columns := endpointColumns + `)`
+	values := `VALUES ($1, $2, $1, $1, $3, 'all', 'alaw,ulaw', 'no', 'yes', 'yes', $4)`
+	update := `transport=EXCLUDED.transport, aors=EXCLUDED.aors, auth=EXCLUDED.auth,
 				context=EXCLUDED.context, disallow=EXCLUDED.disallow, allow=EXCLUDED.allow,
 				direct_media=EXCLUDED.direct_media, webrtc=EXCLUDED.webrtc,
-				dtls_auto_generate_cert=EXCLUDED.dtls_auto_generate_cert, set_var=EXCLUDED.set_var
-			WHERE ps_endpoints.set_var=EXCLUDED.set_var`, endpoint.ID, endpoint.Transport, endpoint.Context, managedMarker)
-	} else {
-		result, err = tx.ExecContext(ctx, `INSERT INTO ps_endpoints `+endpointColumns+` `+endpointValues, endpoint.ID, endpoint.Transport, endpoint.Context, managedMarker)
+				dtls_auto_generate_cert=EXCLUDED.dtls_auto_generate_cert, set_var=EXCLUDED.set_var`
+	if endpoint.External {
+		// A plain phone, usually behind NAT: answer to where its packets come from.
+		columns = endpointColumns + `, rtp_symmetric, force_rport, rewrite_contact)`
+		values = `VALUES ($1, $2, $1, $1, $3, 'all', 'alaw,ulaw', 'no', 'no', 'no', $4, 'yes', 'yes', 'yes')`
+		update += `, rtp_symmetric=EXCLUDED.rtp_symmetric, force_rport=EXCLUDED.force_rport, rewrite_contact=EXCLUDED.rewrite_contact`
 	}
+	statement := `INSERT INTO ps_endpoints ` + columns + ` ` + values
+	if endpointExists {
+		statement += ` ON CONFLICT (id) DO UPDATE SET ` + update + ` WHERE ps_endpoints.set_var=EXCLUDED.set_var`
+	}
+	result, err = tx.ExecContext(ctx, statement, endpoint.ID, endpoint.Transport, endpoint.Context, managedMarker)
 	if err != nil {
 		return err
 	}
@@ -309,6 +318,10 @@ func ensureDialplanRoute(ctx context.Context, tx *sql.Tx, endpoint Endpoint) err
 	if err != nil {
 		return err
 	}
+	target := endpoint.RouteTarget
+	if target == "" {
+		target = endpoint.ID
+	}
 	var priorities int
 	var routeMatches bool
 	for rows.Next() {
@@ -319,7 +332,7 @@ func ensureDialplanRoute(ctx context.Context, tx *sql.Tx, endpoint Endpoint) err
 			return err
 		}
 		priorities++
-		if priority == 1 && app == "Dial" && appData == "PJSIP/"+endpoint.ID {
+		if priority == 1 && app == "Dial" && appData == "PJSIP/"+target {
 			routeMatches = true
 		}
 	}
@@ -336,14 +349,23 @@ func ensureDialplanRoute(ctx context.Context, tx *sql.Tx, endpoint Endpoint) err
 		}
 		return errors.New("dialplan extension is already owned by another configuration")
 	}
-	_, err = tx.ExecContext(ctx, `INSERT INTO extensions (context, exten, priority, app, appdata) VALUES ($1, $2, 1, 'Dial', $3)`, endpoint.Context, endpoint.Extension, "PJSIP/"+endpoint.ID)
+	_, err = tx.ExecContext(ctx, `INSERT INTO extensions (context, exten, priority, app, appdata) VALUES ($1, $2, 1, 'Dial', $3)`, endpoint.Context, endpoint.Extension, "PJSIP/"+target)
 	return err
 }
 
-// RemoveEndpoint deletes only the three EchoPBX-owned PJSIP objects. It is not
-// called when a user is unassigned; endpoint lifecycle is independent from user
-// assignment. Do not use shared IDs for unmanaged Asterisk objects.
+// RemoveEndpoint deletes the three EchoPBX-owned PJSIP objects and the routes
+// that ring only them. Do not use shared IDs for unmanaged Asterisk objects.
 func (p *Projector) RemoveEndpoint(ctx context.Context, endpointID string) error {
+	return p.removeEndpoint(ctx, endpointID, true)
+}
+
+// RemoveDevice deletes the PJSIP objects of a switched-off device and leaves the
+// dialplan, which the caller publishes again.
+func (p *Projector) RemoveDevice(ctx context.Context, endpointID string) error {
+	return p.removeEndpoint(ctx, endpointID, false)
+}
+
+func (p *Projector) removeEndpoint(ctx context.Context, endpointID string, withRoutes bool) error {
 	if !p.Ready() {
 		return sql.ErrConnDone
 	}
@@ -376,6 +398,9 @@ func (p *Projector) RemoveEndpoint(ctx context.Context, endpointID string) error
 		if _, err := tx.ExecContext(ctx, `DELETE FROM `+table+` WHERE id=$1`, endpointID); err != nil {
 			return err
 		}
+	}
+	if !withRoutes {
+		return tx.Commit()
 	}
 	dialTarget := "PJSIP/" + endpointID
 	if _, err := tx.ExecContext(ctx, `DELETE FROM extensions WHERE left(context,8)='echopbx-' AND (appdata=$1 OR left(appdata, char_length($1)+1)=$1 || ',')`, dialTarget); err != nil {

@@ -328,6 +328,16 @@ func importStep(priority Application) (Step, error) {
 		}
 		return step, nil
 	case "NoOp":
+		if rest, ok := strings.CutPrefix(data, noDevice); ok {
+			id, timeout, hasTimeout := strings.Cut(rest, ",")
+			target := "PJSIP/" + id
+			if hasTimeout {
+				target += "," + timeout
+			}
+			if endpoint, seconds, ok := parseDial(target); ok && endpoint == id {
+				return Step{Kind: "dial", EndpointID: endpoint, Timeout: seconds}, nil
+			}
+		}
 		if strings.ContainsAny(data, ",;\"\r\n") || utf8.RuneCountInString(data) > maxNoOpRunes {
 			return Step{}, ImportError{Reason: "NoOp uses text this editor does not keep"}
 		}
@@ -339,11 +349,11 @@ func importStep(priority Application) (Step, error) {
 
 func parseDial(data string) (string, int, bool) {
 	parts := strings.Split(data, ",")
-	if len(parts) > 2 || !strings.HasPrefix(parts[0], "PJSIP/") {
+	if len(parts) > 2 {
 		return "", 0, false
 	}
-	endpoint := strings.TrimPrefix(parts[0], "PJSIP/")
-	if !endpointPattern.MatchString(endpoint) {
+	endpoint, ok := dialedEndpoint(parts[0])
+	if !ok {
 		return "", 0, false
 	}
 	if len(parts) == 1 {

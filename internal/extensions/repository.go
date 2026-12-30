@@ -23,6 +23,15 @@ type Extension struct {
 	Number            string `json:"number"`
 	Name              string `json:"name"`
 	ProvisioningState string `json:"provisioningState"`
+	SoftphoneEnabled  bool   `json:"softphoneEnabled"`
+	ExternalSIP       bool   `json:"externalSipEnabled"`
+}
+
+// extensionColumns are what scanExtension reads, from the extensions table as e.
+const extensionColumns = `e.id::text,e.extension,e.display_name,e.provisioning_state,e.softphone_enabled,e.sip_enabled`
+
+func scanExtension(row interface{ Scan(...any) error }, e *Extension, more ...any) error {
+	return row.Scan(append([]any{&e.ID, &e.Number, &e.Name, &e.ProvisioningState, &e.SoftphoneEnabled, &e.ExternalSIP}, more...)...)
 }
 
 type SIPTrunk struct {
@@ -44,6 +53,11 @@ type ProvisioningData struct {
 	EndpointID  string
 	Username    string
 	Ciphertext  []byte
+	// The devices that are switched on; ExternalCiphertext is the password of
+	// the external SIP account.
+	Softphone          bool
+	External           bool
+	ExternalCiphertext []byte
 }
 
 type SoftphoneCredential struct {
@@ -245,7 +259,7 @@ func (r *Repository) Close() error {
 }
 
 func (r *Repository) ListForUser(ctx context.Context, tenantID, userID string) ([]Extension, error) {
-	rows, err := r.db.QueryContext(ctx, `SELECT e.id::text,e.extension,e.display_name,e.provisioning_state FROM extensions e JOIN user_extensions ue ON ue.tenant_id=e.tenant_id AND ue.extension_id=e.id JOIN users u ON u.id=ue.user_id WHERE e.tenant_id=$1::uuid AND u.id=$2::uuid AND u.active=TRUE AND e.enabled=TRUE ORDER BY e.extension`, tenantID, userID)
+	rows, err := r.db.QueryContext(ctx, `SELECT `+extensionColumns+` FROM extensions e JOIN user_extensions ue ON ue.tenant_id=e.tenant_id AND ue.extension_id=e.id JOIN users u ON u.id=ue.user_id WHERE e.tenant_id=$1::uuid AND u.id=$2::uuid AND u.active=TRUE AND e.enabled=TRUE ORDER BY e.extension`, tenantID, userID)
 	if err != nil {
 		return nil, err
 	}
@@ -253,7 +267,7 @@ func (r *Repository) ListForUser(ctx context.Context, tenantID, userID string) (
 	out := make([]Extension, 0)
 	for rows.Next() {
 		var e Extension
-		if err := rows.Scan(&e.ID, &e.Number, &e.Name, &e.ProvisioningState); err != nil {
+		if err := scanExtension(rows, &e); err != nil {
 			return nil, err
 		}
 		out = append(out, e)
@@ -262,7 +276,7 @@ func (r *Repository) ListForUser(ctx context.Context, tenantID, userID string) (
 }
 
 func (r *Repository) ListProvisionedForUser(ctx context.Context, tenantID, userID string) ([]Extension, error) {
-	rows, err := r.db.QueryContext(ctx, `SELECT e.id::text,e.extension,e.display_name,e.provisioning_state FROM extensions e JOIN user_extensions ue ON ue.tenant_id=e.tenant_id AND ue.extension_id=e.id JOIN users u ON u.id=ue.user_id WHERE e.tenant_id=$1::uuid AND u.id=$2::uuid AND u.active=TRUE AND e.enabled=TRUE AND e.provisioning_state='active' ORDER BY e.extension`, tenantID, userID)
+	rows, err := r.db.QueryContext(ctx, `SELECT `+extensionColumns+` FROM extensions e JOIN user_extensions ue ON ue.tenant_id=e.tenant_id AND ue.extension_id=e.id JOIN users u ON u.id=ue.user_id WHERE e.tenant_id=$1::uuid AND u.id=$2::uuid AND u.active=TRUE AND e.enabled=TRUE AND e.provisioning_state='active' ORDER BY e.extension`, tenantID, userID)
 	if err != nil {
 		return nil, err
 	}
@@ -270,7 +284,7 @@ func (r *Repository) ListProvisionedForUser(ctx context.Context, tenantID, userI
 	out := make([]Extension, 0)
 	for rows.Next() {
 		var e Extension
-		if err := rows.Scan(&e.ID, &e.Number, &e.Name, &e.ProvisioningState); err != nil {
+		if err := scanExtension(rows, &e); err != nil {
 			return nil, err
 		}
 		out = append(out, e)
@@ -278,15 +292,16 @@ func (r *Repository) ListProvisionedForUser(ctx context.Context, tenantID, userI
 	return out, rows.Err()
 }
 
-// AssignedForUser returns one enabled extension only if it is assigned to the user.
+// AssignedForUser returns one extension only if it is assigned to the user and
+// its softphone can be used.
 func (r *Repository) AssignedForUser(ctx context.Context, tenantID, userID, extensionID string) (Extension, error) {
 	var e Extension
-	err := r.db.QueryRowContext(ctx, `SELECT e.id::text,e.extension,e.display_name,e.provisioning_state FROM extensions e JOIN user_extensions ue ON ue.tenant_id=e.tenant_id AND ue.extension_id=e.id JOIN users u ON u.id=ue.user_id WHERE e.tenant_id=$1::uuid AND u.id=$2::uuid AND u.active=TRUE AND e.id=$3::uuid AND e.enabled=TRUE AND e.provisioning_state='active'`, tenantID, userID, extensionID).Scan(&e.ID, &e.Number, &e.Name, &e.ProvisioningState)
+	err := scanExtension(r.db.QueryRowContext(ctx, `SELECT `+extensionColumns+` FROM extensions e JOIN user_extensions ue ON ue.tenant_id=e.tenant_id AND ue.extension_id=e.id JOIN users u ON u.id=ue.user_id WHERE e.tenant_id=$1::uuid AND u.id=$2::uuid AND u.active=TRUE AND e.id=$3::uuid AND e.enabled=TRUE AND e.softphone_enabled=TRUE AND e.provisioning_state='active'`, tenantID, userID, extensionID), &e)
 	return e, err
 }
 
 func (r *Repository) ListEnabled(ctx context.Context, tenantID string) ([]Extension, error) {
-	rows, err := r.db.QueryContext(ctx, `SELECT id::text,extension,display_name,provisioning_state FROM extensions WHERE tenant_id=$1::uuid AND enabled=TRUE ORDER BY extension`, tenantID)
+	rows, err := r.db.QueryContext(ctx, `SELECT `+extensionColumns+` FROM extensions e WHERE tenant_id=$1::uuid AND enabled=TRUE ORDER BY extension`, tenantID)
 	if err != nil {
 		return nil, err
 	}
@@ -294,7 +309,7 @@ func (r *Repository) ListEnabled(ctx context.Context, tenantID string) ([]Extens
 	out := make([]Extension, 0)
 	for rows.Next() {
 		var e Extension
-		if err := rows.Scan(&e.ID, &e.Number, &e.Name, &e.ProvisioningState); err != nil {
+		if err := scanExtension(rows, &e); err != nil {
 			return nil, err
 		}
 		out = append(out, e)
@@ -306,20 +321,62 @@ func (r *Repository) ListEnabled(ctx context.Context, tenantID string) ([]Extens
 // Tenant 1 keeps echopbx_<number>; the others are echopbx_t<NNN>_<number>.
 func (r *Repository) CreateExtension(ctx context.Context, tenantID, number, name string, passwordCiphertext []byte) (Extension, error) {
 	var e Extension
-	err := r.db.QueryRowContext(ctx, `INSERT INTO extensions(tenant_id,extension,display_name,sip_endpoint_id,sip_auth_username,sip_password_ciphertext,provisioning_state) SELECT t.id,$2,$3,p.endpoint,p.endpoint,$4,'pending' FROM tenants t CROSS JOIN LATERAL (SELECT CASE WHEN t.number=1 THEN 'echopbx_' ELSE 'echopbx_t' || lpad(t.number::text,3,'0') || '_' END || $2 AS endpoint) p WHERE t.id=$1::uuid RETURNING id::text,extension,display_name,provisioning_state`, tenantID, number, name, passwordCiphertext).Scan(&e.ID, &e.Number, &e.Name, &e.ProvisioningState)
+	err := scanExtension(r.db.QueryRowContext(ctx, `INSERT INTO extensions AS e(tenant_id,extension,display_name,sip_endpoint_id,sip_auth_username,sip_password_ciphertext,provisioning_state) SELECT t.id,$2,$3,p.endpoint,p.endpoint,$4,'pending' FROM tenants t CROSS JOIN LATERAL (SELECT CASE WHEN t.number=1 THEN 'echopbx_' ELSE 'echopbx_t' || lpad(t.number::text,3,'0') || '_' END || $2 AS endpoint) p WHERE t.id=$1::uuid RETURNING `+extensionColumns, tenantID, number, name, passwordCiphertext), &e)
 	return e, err
 }
 
 func (r *Repository) ProvisioningData(ctx context.Context, tenantID, extensionID string) (ProvisioningData, error) {
 	var data ProvisioningData
-	err := r.db.QueryRowContext(ctx, `SELECT id::text,extension,sip_endpoint_id,sip_auth_username,sip_password_ciphertext FROM extensions WHERE tenant_id=$1::uuid AND id=$2::uuid AND enabled=TRUE`, tenantID, extensionID).Scan(&data.ExtensionID, &data.Extension, &data.EndpointID, &data.Username, &data.Ciphertext)
+	err := r.db.QueryRowContext(ctx, `SELECT id::text,extension,sip_endpoint_id,sip_auth_username,sip_password_ciphertext,softphone_enabled,sip_enabled,sip_password_external_ciphertext FROM extensions WHERE tenant_id=$1::uuid AND id=$2::uuid AND enabled=TRUE`, tenantID, extensionID).Scan(&data.ExtensionID, &data.Extension, &data.EndpointID, &data.Username, &data.Ciphertext, &data.Softphone, &data.External, &data.ExternalCiphertext)
 	return data, err
 }
 
-func (r *Repository) RenameExtension(ctx context.Context, tenantID, extensionID, name string) (Extension, error) {
+// ExtensionChange is what an administrator may change; nil leaves a value alone.
+type ExtensionChange struct {
+	Name             *string
+	SoftphoneEnabled *bool
+	ExternalSIP      *bool
+	// ExternalCiphertext becomes the external password if the account is on and
+	// has none. Switching the account off discards its password.
+	ExternalCiphertext []byte
+}
+
+func (r *Repository) UpdateExtension(ctx context.Context, tenantID, extensionID string, change ExtensionChange) (Extension, error) {
 	var e Extension
-	err := r.db.QueryRowContext(ctx, `UPDATE extensions SET display_name=$3, updated_at=now() WHERE tenant_id=$1::uuid AND id=$2::uuid AND enabled=TRUE RETURNING id::text, extension, display_name, provisioning_state`, tenantID, extensionID, name).Scan(&e.ID, &e.Number, &e.Name, &e.ProvisioningState)
+	err := scanExtension(r.db.QueryRowContext(ctx, `UPDATE extensions e SET display_name=COALESCE($3,display_name),
+		softphone_enabled=COALESCE($4,softphone_enabled), sip_enabled=COALESCE($5,sip_enabled),
+		sip_password_external_ciphertext=CASE WHEN COALESCE($5,sip_enabled) THEN COALESCE(sip_password_external_ciphertext,$6) END,
+		updated_at=now() WHERE tenant_id=$1::uuid AND id=$2::uuid AND enabled=TRUE RETURNING `+extensionColumns,
+		tenantID, extensionID, change.Name, change.SoftphoneEnabled, change.ExternalSIP, nullableBytes(change.ExternalCiphertext)), &e)
 	return e, err
+}
+
+// ExternalAccount reads an extension for its external SIP account, and whether
+// the user is assigned to it.
+func (r *Repository) ExternalAccount(ctx context.Context, tenantID, userID, extensionID string) (e Extension, endpointID string, assigned bool, err error) {
+	err = scanExtension(r.db.QueryRowContext(ctx, `SELECT `+extensionColumns+`,e.sip_endpoint_id,
+		EXISTS(SELECT 1 FROM user_extensions ue JOIN users u ON u.id=ue.user_id AND u.active=TRUE WHERE ue.tenant_id=e.tenant_id AND ue.extension_id=e.id AND u.id=$3::uuid)
+		FROM extensions e WHERE e.tenant_id=$1::uuid AND e.id=$2::uuid AND e.enabled=TRUE`, tenantID, extensionID, userID), &e, &endpointID, &assigned)
+	return e, endpointID, assigned, err
+}
+
+// SetExternalPassword replaces the password of a switched-on external account.
+func (r *Repository) SetExternalPassword(ctx context.Context, tenantID, extensionID string, ciphertext []byte) error {
+	result, err := r.db.ExecContext(ctx, `UPDATE extensions SET sip_password_external_ciphertext=$3,updated_at=now() WHERE tenant_id=$1::uuid AND id=$2::uuid AND enabled=TRUE AND sip_enabled=TRUE`, tenantID, extensionID, ciphertext)
+	if err != nil {
+		return err
+	}
+	return requireRow(result)
+}
+
+// EndpointDevices says which devices of the extension with this endpoint id are
+// switched on. An unknown id counts as a plain softphone.
+func (r *Repository) EndpointDevices(ctx context.Context, tenantID, endpointID string) (softphone, external bool, err error) {
+	err = r.db.QueryRowContext(ctx, `SELECT softphone_enabled,sip_enabled FROM extensions WHERE tenant_id=$1::uuid AND sip_endpoint_id=$2 AND enabled=TRUE`, tenantID, endpointID).Scan(&softphone, &external)
+	if errors.Is(err, sql.ErrNoRows) {
+		return true, false, nil
+	}
+	return softphone, external, err
 }
 
 func (r *Repository) DeleteExtension(ctx context.Context, tenantID, extensionID string) (bool, error) {
@@ -345,7 +402,7 @@ func (r *Repository) SetProvisioningState(ctx context.Context, tenantID, extensi
 func (r *Repository) AssignedSoftphoneCredential(ctx context.Context, tenantID, userID, extensionID string) (Extension, SoftphoneCredential, error) {
 	var e Extension
 	var credential SoftphoneCredential
-	err := r.db.QueryRowContext(ctx, `SELECT e.id::text,e.extension,e.display_name,e.provisioning_state,e.sip_auth_username,e.sip_password_ciphertext FROM extensions e JOIN user_extensions ue ON ue.tenant_id=e.tenant_id AND ue.extension_id=e.id JOIN users u ON u.id=ue.user_id WHERE e.tenant_id=$1::uuid AND u.id=$2::uuid AND u.active=TRUE AND e.id=$3::uuid AND e.enabled=TRUE AND e.provisioning_state='active' AND e.sip_password_ciphertext IS NOT NULL`, tenantID, userID, extensionID).Scan(&e.ID, &e.Number, &e.Name, &e.ProvisioningState, &credential.Username, &credential.Ciphertext)
+	err := r.db.QueryRowContext(ctx, `SELECT e.id::text,e.extension,e.display_name,e.provisioning_state,e.softphone_enabled,e.sip_enabled,e.sip_auth_username,e.sip_password_ciphertext FROM extensions e JOIN user_extensions ue ON ue.tenant_id=e.tenant_id AND ue.extension_id=e.id JOIN users u ON u.id=ue.user_id WHERE e.tenant_id=$1::uuid AND u.id=$2::uuid AND u.active=TRUE AND e.id=$3::uuid AND e.enabled=TRUE AND e.softphone_enabled=TRUE AND e.provisioning_state='active' AND e.sip_password_ciphertext IS NOT NULL`, tenantID, userID, extensionID).Scan(&e.ID, &e.Number, &e.Name, &e.ProvisioningState, &e.SoftphoneEnabled, &e.ExternalSIP, &credential.Username, &credential.Ciphertext)
 	return e, credential, err
 }
 

@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/EchoPBX/echopbx-gateway/internal/asteriskrealtime"
+	"github.com/EchoPBX/echopbx-gateway/internal/dialplan"
 	"github.com/EchoPBX/echopbx-gateway/internal/extensions"
 	"github.com/EchoPBX/echopbx-gateway/internal/secrets"
 	"github.com/go-chi/chi/v5"
@@ -117,7 +118,7 @@ func (s *Server) renameExtension(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "name must be 1–100 characters", http.StatusBadRequest)
 		return
 	}
-	extension, err := s.extensions.RenameExtension(r.Context(), requestTenant(r).Tenant.ID, extensionID, input.Name)
+	extension, err := s.extensions.UpdateExtension(r.Context(), requestTenant(r).Tenant.ID, extensionID, extensions.ExtensionChange{Name: &input.Name})
 	if errors.Is(err, sql.ErrNoRows) {
 		http.NotFound(w, r)
 		return
@@ -216,10 +217,12 @@ func (s *Server) deleteExtension(w http.ResponseWriter, r *http.Request) {
 	// their credentials would keep working after deletion.
 	published := s.inAsterisk(tenant) || state != "pending"
 	if s.realtimeProjector != nil && published {
-		if err := s.realtimeProjector.RemoveEndpoint(r.Context(), endpointID); err != nil {
-			s.log.Warn("remove Asterisk endpoint failed", zap.String("endpoint_id", endpointID), zap.Error(err))
-			http.Error(w, "unable to remove the extension from Asterisk", http.StatusInternalServerError)
-			return
+		for _, id := range []string{endpointID, dialplan.ExternalEndpoint(endpointID)} {
+			if err := s.realtimeProjector.RemoveEndpoint(r.Context(), id); err != nil {
+				s.log.Warn("remove Asterisk endpoint failed", zap.String("endpoint_id", id), zap.Error(err))
+				http.Error(w, "unable to remove the extension from Asterisk", http.StatusInternalServerError)
+				return
+			}
 		}
 	}
 	if err := s.retireExtensionRoute(r.Context(), tenant, number, endpointID, published); err != nil && !missingDialplanTable(err) {
@@ -259,32 +262,54 @@ func (s *Server) projectExtension(ctx context.Context, tenant extensions.Tenant,
 	if err != nil {
 		return err
 	}
-	password, err := s.secretBox.Open(data.Ciphertext)
-	if err != nil {
-		return fmt.Errorf("decrypt extension credential: %w", err)
+	// Switched-off devices go first, so that their credentials stop working even
+	// if what follows fails.
+	if err := s.removeDisabledDevices(ctx, data); err != nil {
+		return err
 	}
-	defer func() {
-		for i := range password {
-			password[i] = 0
-		}
-	}()
 	phoneContext := s.phoneContext(tenant)
 	existing, err := s.extensions.GetDialplanRoute(ctx, tenant.ID, phoneContext, data.Extension)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) && !missingDialplanTable(err) {
 		return err
 	}
 	hasRoute := err == nil
-	if err := s.realtimeProjector.ProvisionEndpoint(ctx, asteriskrealtime.Endpoint{
-		ID: data.EndpointID, Extension: data.Extension, Username: data.Username, Password: string(password),
-		Transport: s.cfg.AsteriskRealtime.PJSIPTransport, Context: phoneContext, SkipDialplan: hasRoute,
-	}); err != nil {
-		return err
+	devices := []struct {
+		on         bool
+		ciphertext []byte
+		endpoint   asteriskrealtime.Endpoint
+	}{
+		{data.Softphone, data.Ciphertext, asteriskrealtime.Endpoint{ID: data.EndpointID, Username: data.Username, Transport: s.cfg.AsteriskRealtime.PJSIPTransport}},
+		{data.External, data.ExternalCiphertext, asteriskrealtime.Endpoint{ID: dialplan.ExternalEndpoint(data.EndpointID), Username: dialplan.ExternalEndpoint(data.EndpointID), Transport: s.cfg.AsteriskRealtime.SIPTransport, External: true}},
 	}
-	if hasRoute {
-		if err := s.publishDialplan(ctx, existing); err != nil {
+	// The first device also claims the number in the phone context.
+	claim := !hasRoute
+	for _, device := range devices {
+		if !device.on {
+			continue
+		}
+		password, err := s.secretBox.Open(device.ciphertext)
+		if err != nil {
+			return fmt.Errorf("decrypt extension credential: %w", err)
+		}
+		endpoint := device.endpoint
+		endpoint.Extension, endpoint.Context, endpoint.Password = data.Extension, phoneContext, string(password)
+		endpoint.SkipDialplan, endpoint.RouteTarget = !claim, data.EndpointID
+		clear(password)
+		if err := s.realtimeProjector.ProvisionEndpoint(ctx, endpoint); err != nil {
 			return err
 		}
-	} else if err := s.extensions.SaveDefaultDialplan(ctx, tenant.ID, phoneContext, data.Extension, data.EndpointID); err != nil && !missingDialplanTable(err) {
+		claim = false
+	}
+	if hasRoute {
+		if err := s.publishDialplan(ctx, tenant.ID, existing); err != nil {
+			return err
+		}
+	} else if data.Softphone || data.External {
+		if err := s.extensions.SaveDefaultDialplan(ctx, tenant.ID, phoneContext, data.Extension, data.EndpointID); err != nil && !missingDialplanTable(err) {
+			return err
+		}
+	}
+	if err := s.publishRoutesRinging(ctx, tenant.ID, data.EndpointID); err != nil {
 		return err
 	}
 	// Another tenant's phone only works once Asterisk has loaded its contexts.

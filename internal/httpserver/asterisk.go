@@ -131,7 +131,7 @@ func (s *Server) publishTenantRoutes(ctx context.Context, tenantID string) error
 			s.log.Warn("stored dialplan route cannot be published", zap.String("context", route.Context), zap.String("extension", route.Extension), zap.Error(err))
 			continue
 		}
-		if err := s.publishDialplan(ctx, route); err != nil {
+		if err := s.publishDialplan(ctx, tenantID, route); err != nil {
 			return err
 		}
 	}

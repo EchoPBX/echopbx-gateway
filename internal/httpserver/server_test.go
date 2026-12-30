@@ -687,7 +687,7 @@ func TestSIPWebSocketProxyUpgradesAndRelaysToAsterisk(t *testing.T) {
 	cfg.HTTP.AllowedOrigins = []string{origin}
 	cfg.Asterisk.SIPWebSocketURL = "ws://asterisk.internal:8088/ws"
 	s := New(cfg, zap.NewNop(), events.NewBus())
-	s.assignedExtensions = assignedExtensionStub{provisioned: []extensions.Extension{{ID: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb", Number: "1001", ProvisioningState: "active"}}}
+	s.assignedExtensions = assignedExtensionStub{provisioned: []extensions.Extension{{ID: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb", Number: "1001", ProvisioningState: "active", SoftphoneEnabled: true}}}
 	asteriskSide, asteriskClient := newPipeWebSocketPair(t)
 	s.sipWebSocketDial = func(_ context.Context, endpoint string) (*websocket.Conn, error) {
 		if endpoint != cfg.Asterisk.SIPWebSocketURL {

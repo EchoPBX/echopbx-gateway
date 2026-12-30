@@ -79,6 +79,23 @@ remove anything from Asterisk: the other tenants' phones keep registering and
 calling until their extensions are deleted. Deleting an extension, route or
 tenant still removes it from Asterisk. Context lines in `ast_config` stay.
 
+## Extension devices
+
+Apply `db/migrations/013_extension_devices.sql` after 012. Each extension has two
+devices: the EchoPBX softphone (on for existing extensions) and an external SIP
+account (off), the PJSIP endpoint `<endpoint id>_sip` with its own password.
+Routes name the extension and ring every device that is switched on.
+
+- `ASTERISK_SIP_ADDRESS` (YAML `asterisk_realtime.sip_address`): the server, as
+  `host:port`, that external phones are told to use. Without it no SIP password
+  can be generated.
+- `ASTERISK_SIP_TRANSPORT` (YAML `asterisk_realtime.sip_transport`, default
+  `transport-udp`): the PJSIP transport of external accounts. It must exist in
+  `pjsip.conf`.
+
+The Realtime `ps_endpoints` table needs `rtp_symmetric`, `force_rport` and
+`rewrite_contact`, which Asterisk's own schema has.
+
 ## Keycloak sign-in
 
 The console uses a server-side OIDC authorization-code flow with PKCE S256. The

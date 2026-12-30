@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -47,6 +48,7 @@ type Server struct {
 	realtimeProjector interface {
 		ProvisionEndpoint(context.Context, asteriskrealtime.Endpoint) error
 		RemoveEndpoint(context.Context, string) error
+		RemoveDevice(context.Context, string) error
 		ListDialplan(context.Context) ([]asteriskrealtime.DialplanRule, error)
 		ReplaceDialplan(context.Context, string, string, []asteriskrealtime.DialplanPriority) error
 		DeleteDialplan(context.Context, string, string) error
@@ -76,7 +78,7 @@ func New(cfg *config.Config, log *zap.Logger, bus sdk.Bus) *Server {
 	r := chi.NewRouter()
 	r.Use(cors.Handler(cors.Options{
 		AllowedOrigins: cfg.HTTP.AllowedOrigins,
-		AllowedMethods: []string{"GET", "POST", "PUT", "DELETE", "OPTIONS"},
+		AllowedMethods: []string{"GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"},
 		AllowedHeaders: []string{"Accept", "Authorization", "Content-Type", tenantHeader},
 	}))
 	s := &Server{cfg: cfg, log: log, bus: bus, r: r, jwt: v, jwtErr: jwtErr, secretBox: secretBox, loginAttempts: make(map[string][]time.Time), oidcStates: make(map[string]oidcAuthState)}
@@ -98,6 +100,7 @@ func (s *Server) SetExtensionRepository(repo *extensions.Repository) {
 func (s *Server) SetRealtimeProjector(projector interface {
 	ProvisionEndpoint(context.Context, asteriskrealtime.Endpoint) error
 	RemoveEndpoint(context.Context, string) error
+	RemoveDevice(context.Context, string) error
 	ListDialplan(context.Context) ([]asteriskrealtime.DialplanRule, error)
 	ReplaceDialplan(context.Context, string, string, []asteriskrealtime.DialplanPriority) error
 	DeleteDialplan(context.Context, string, string) error
@@ -172,6 +175,8 @@ func (s *Server) routes() {
 	s.r.Get("/v1/extensions", s.tenantRoute(s.listExtensions))
 	s.r.Post("/v1/extensions", s.tenantRoute(s.createExtension))
 	s.r.Put("/v1/extensions/{extensionID}", s.tenantRoute(s.renameExtension))
+	s.r.Patch("/v1/extensions/{extensionID}", s.tenantRoute(s.updateExtension))
+	s.r.Post("/v1/extensions/{extensionID}/sip-account", s.tenantRoute(s.newSIPAccount))
 	s.r.Post("/v1/extensions/{extensionID}/provision", s.tenantRoute(s.provisionExtension))
 	s.r.Delete("/v1/extensions/{extensionID}", s.tenantRoute(s.deleteExtension))
 	s.r.Get("/v1/dialplan", s.tenantRoute(s.listDialplan))
@@ -976,7 +981,7 @@ func (s *Server) sipWebSocketProxy(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "unable to verify phone extension access", http.StatusInternalServerError)
 		return
 	}
-	if len(assigned) == 0 {
+	if !slices.ContainsFunc(assigned, func(e extensions.Extension) bool { return e.SoftphoneEnabled }) {
 		http.Error(w, "an active assigned extension is required for SIP signaling", http.StatusForbidden)
 		return
 	}

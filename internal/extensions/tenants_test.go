@@ -68,6 +68,10 @@ func TestMigrationMovesExistingDataToDefaultTenant(t *testing.T) {
 
 	d.migrate()
 
+	if got := d.value(`SELECT concat_ws(' ',softphone_enabled,sip_enabled,sip_password_external_ciphertext IS NULL) FROM extensions WHERE id=$1`, extension); got != "t f t" {
+		t.Errorf("an existing extension's devices: %s", got)
+	}
+
 	tenant := d.defaultTenantID()
 	if name := d.value(`SELECT name FROM tenants WHERE id=$1`, tenant); name != "Default" {
 		t.Fatalf("default tenant is named %q", name)
