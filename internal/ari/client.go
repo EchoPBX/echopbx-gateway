@@ -5,6 +5,8 @@ import (
 	"crypto/tls"
 	"encoding/base64"
 	"errors"
+	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"sync"
@@ -147,6 +149,46 @@ func (c *Client) Reload(cfg *config.Config) {
 	c.cfg = cfg
 	c.fake = cfg.ARI.Fake
 	c.mu.Unlock()
+}
+
+// ReloadDialplan asks Asterisk to reload pbx_config.so so that the contexts in
+// the realtime-backed dialplan file are re-read. Fake mode succeeds without a
+// request. Errors never include the ARI URL's credentials or the password.
+func (c *Client) ReloadDialplan(ctx context.Context) error {
+	if c.fakeEnabled() {
+		return nil
+	}
+	cfg := c.currentConfig()
+	if cfg.ARI.URL == "" {
+		return errors.New("ARI is not configured")
+	}
+	base, err := url.Parse(cfg.ARI.URL)
+	if err != nil || base.Host == "" || (base.Scheme != "http" && base.Scheme != "https") {
+		return errors.New("ARI URL must be an http(s) URL")
+	}
+	target := url.URL{Scheme: base.Scheme, Host: base.Host, Path: "/ari/asterisk/modules/pbx_config.so"}
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPut, target.String(), nil)
+	if err != nil {
+		return errors.New("ARI dialplan reload request could not be built")
+	}
+	req.SetBasicAuth(cfg.ARI.Username, cfg.ARI.Password)
+	req.Header.Set("User-Agent", "echopbx-gateway")
+	resp, err := (&http.Client{}).Do(req)
+	if err != nil {
+		var urlErr *url.Error
+		if errors.As(err, &urlErr) {
+			return fmt.Errorf("ARI dialplan reload failed: %w", urlErr.Err)
+		}
+		return errors.New("ARI dialplan reload failed")
+	}
+	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
+	if resp.StatusCode != http.StatusNoContent && resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("ARI dialplan reload failed: HTTP %d", resp.StatusCode)
+	}
+	return nil
 }
 
 func (c *Client) Status() Status {

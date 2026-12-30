@@ -33,6 +33,9 @@ type Config struct {
 	AsteriskRealtime struct {
 		PJSIPTransport string `yaml:"pjsip_transport"`
 		PJSIPContext   string `yaml:"pjsip_context"`
+		// TenantContexts lets extensions of tenants 2+ register and call in their
+		// own Asterisk contexts. Off by default: only tenant 1 is written to Asterisk.
+		TenantContexts bool `yaml:"tenant_contexts"`
 	} `yaml:"asterisk_realtime"`
 	Asterisk struct {
 		SIPWebSocketURL string `yaml:"sip_websocket_url"`
@@ -189,6 +192,9 @@ func Load(path string) (*Config, error) {
 	}
 	if v := os.Getenv("ASTERISK_RT_PJSIP_CONTEXT"); v != "" {
 		c.AsteriskRealtime.PJSIPContext = v
+	}
+	if v := os.Getenv("ASTERISK_TENANT_CONTEXTS"); v != "" {
+		c.AsteriskRealtime.TenantContexts = strings.EqualFold(v, "true") || v == "1"
 	}
 	if v := os.Getenv("ECHOPBX_DB_PORT"); v != "" {
 		p, err := strconv.Atoi(v)

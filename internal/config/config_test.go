@@ -284,3 +284,41 @@ func TestProductionSoftphoneUsesShortLivedTURNRESTCredentials(t *testing.T) {
 		t.Fatal("production must not use static TURN credentials")
 	}
 }
+
+func TestTenantContextsFlagIsOffByDefaultAndParsesEnvironment(t *testing.T) {
+	t.Setenv("ECHOPBX_ENV_FILE", "")
+	t.Setenv("ASTERISK_TENANT_CONTEXTS", "")
+	c, err := Load("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.AsteriskRealtime.TenantContexts {
+		t.Fatal("tenant contexts must be off by default")
+	}
+	for value, want := range map[string]bool{"true": true, "TRUE": true, "1": true, "false": false, "0": false, "yes": false} {
+		t.Setenv("ASTERISK_TENANT_CONTEXTS", value)
+		c, err := Load("")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if c.AsteriskRealtime.TenantContexts != want {
+			t.Fatalf("ASTERISK_TENANT_CONTEXTS=%q: got %v, want %v", value, c.AsteriskRealtime.TenantContexts, want)
+		}
+	}
+}
+
+func TestTenantContextsFlagLoadsFromYAML(t *testing.T) {
+	t.Setenv("ECHOPBX_ENV_FILE", "")
+	t.Setenv("ASTERISK_TENANT_CONTEXTS", "")
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(path, []byte("asterisk_realtime:\n  tenant_contexts: true\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !c.AsteriskRealtime.TenantContexts {
+		t.Fatal("tenant_contexts from YAML was not loaded")
+	}
+}
