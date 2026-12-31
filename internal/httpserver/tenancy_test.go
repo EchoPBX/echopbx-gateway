@@ -477,7 +477,7 @@ func (w *tenantWorld) me(who person, tenantID string) meResponse {
 
 func TestSessionDescribesTheTenant(t *testing.T) {
 	w := newTenantWorld(t)
-	tenantPermissions := []string{"calls.register_extension", "calls.make_call", "calls.history.view", "users.manage", "extensions.manage", "dialplans.manage", "trunks.manage", "system.roles.manage"}
+	tenantPermissions := []string{"calls.register_extension", "calls.make_call", "calls.history.view", "users.manage", "extensions.manage", "dialplans.manage", "trunks.manage", "system.roles.manage", "queues.manage"}
 
 	one := w.me(w.alice, "")
 	if one.Sub != w.alice.id || one.Email != w.alice.email || one.PlatformAdmin || one.Tenant == nil || one.Tenant.ID != w.a || one.Tenant.Number != 1 || one.Role != "owner" || !slices.Equal(one.Permissions, tenantPermissions) {
