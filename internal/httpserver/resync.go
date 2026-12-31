@@ -58,7 +58,7 @@ func (s *Server) resyncTenantLines(ctx context.Context, tenant extensions.Tenant
 	s.asteriskMu.Lock()
 	defer s.asteriskMu.Unlock()
 	// Each is attempted even when the other fails: both can take access away.
-	linkErr := s.resyncTenantLinks(ctx, tenant)
+	linkErr := errors.Join(s.resyncTenantLinks(ctx, tenant), s.publishCarriers(ctx, tenant), s.writeFlows(ctx, tenant))
 	written, err := s.writeTrunks(ctx, tenant, "")
 	if err != nil {
 		return errors.Join(linkErr, err)

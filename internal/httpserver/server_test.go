@@ -809,3 +809,52 @@ func actingAs(ctx context.Context, userID, role string) context.Context {
 	ctx = context.WithValue(ctx, claimsContextKey{}, map[string]any{"sub": userID})
 	return context.WithValue(ctx, tenantContextKey{}, &tenantContext{Tenant: extensions.Tenant{ID: "dddddddd-dddd-4ddd-8ddd-dddddddddddd", Number: 1, Name: "Default"}, Role: role})
 }
+
+func TestProxyRefusesCallingAndTransferringWithoutPermission(t *testing.T) {
+	for _, method := range []string{"INVITE", "REFER"} {
+		t.Run(method, func(t *testing.T) {
+			browserProxy, browserClient := newPipeWebSocketPair(t)
+			asteriskProxy, asteriskPeer := newPipeWebSocketPair(t)
+			done := make(chan struct{})
+			go func() {
+				proxyWebSocketPair(browserProxy, asteriskProxy, false)
+				close(done)
+			}()
+			defer func() {
+				_ = browserClient.Close()
+				_ = asteriskPeer.Close()
+				<-done
+			}()
+			request := method + " sip:1002@example.test SIP/2.0\r\nCall-ID: call-1\r\nCSeq: 2 " + method + "\r\nContent-Length: 0\r\n\r\n"
+			if err := browserClient.WriteMessage(websocket.TextMessage, []byte(request)); err != nil {
+				t.Fatal(err)
+			}
+			_ = browserClient.SetReadDeadline(time.Now().Add(2 * time.Second))
+			_, message, err := browserClient.ReadMessage()
+			if err != nil {
+				t.Fatalf("no refusal for %s: %v", method, err)
+			}
+			if !strings.HasPrefix(string(message), "SIP/2.0 403 Forbidden") {
+				t.Fatalf("browser received %q", message)
+			}
+		})
+	}
+}
+
+func TestPublicStatusSaysWhenSomethingIsDownWithoutNamingIt(t *testing.T) {
+	for state, want := range map[string]string{"connected": "up", "checking": "up", "not_configured": "up", "disconnected": "degraded", "unavailable": "degraded"} {
+		s := New(&config.Config{}, zap.NewNop(), events.NewBus())
+		s.SetServiceStatus(func() any {
+			return map[string]any{"database": map[string]string{"state": "connected"}, "asterisk_ari": map[string]string{"state": state, "last_error": "secret detail"}}
+		})
+		recorder := httptest.NewRecorder()
+		s.writePublicStatus(recorder, httptest.NewRequest(http.MethodGet, "/v1/status", nil))
+		var body map[string]any
+		if err := json.Unmarshal(recorder.Body.Bytes(), &body); err != nil {
+			t.Fatal(err)
+		}
+		if body["state"] != want || len(body) != 3 {
+			t.Fatalf("component %s: status=%v, want only state=%q, service and time", state, body, want)
+		}
+	}
+}

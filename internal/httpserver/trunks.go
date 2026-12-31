@@ -20,7 +20,7 @@ import (
 	"go.uber.org/zap"
 )
 
-const lineProvider = "gxw4108"
+const lineProvider = "pstn"
 
 var (
 	sipDomainPattern  = regexp.MustCompile(`(?i)^[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?$`)
@@ -60,7 +60,7 @@ func (s *Server) findTrunk(w http.ResponseWriter, r *http.Request, trunkID strin
 func (s *Server) checkLineInput(w http.ResponseWriter, r *http.Request, input *sipTrunkInput) bool {
 	input.Name, input.InboundNumber = strings.TrimSpace(input.Name), strings.TrimSpace(input.InboundNumber)
 	if input.SIPDomain != "" || input.OutboundProxy != "" || input.AuthType != "" || input.AuthUsername != "" || input.Password != "" {
-		http.Error(w, "a GXW4108 line takes only a name and an inbound number; EchoPBX creates its SIP account", http.StatusBadRequest)
+		http.Error(w, "a PSTN gateway line takes only a name and an inbound number; EchoPBX creates its SIP account", http.StatusBadRequest)
 		return false
 	}
 	if input.Name == "" || len(input.Name) > 100 {
@@ -72,6 +72,16 @@ func (s *Server) checkLineInput(w http.ResponseWriter, r *http.Request, input *s
 		return false
 	}
 	tenant := requestTenant(r).Tenant
+	if flow, found, err := s.extensions.FlowByNumber(r.Context(), tenant.ID, input.InboundNumber); err != nil || found {
+		if err == nil && dialplan.DialsOutside(flow.Graph) {
+			http.Error(w, "that flow calls outside, so outside callers cannot reach it", http.StatusBadRequest)
+			return false
+		}
+		if err != nil {
+			s.writeFlowError(w, err)
+		}
+		return err == nil
+	}
 	route, err := s.extensions.GetDialplanRoute(r.Context(), tenant.ID, s.linePhoneContext(tenant), input.InboundNumber)
 	if errors.Is(err, sql.ErrNoRows) {
 		http.Error(w, "that number has no route in the phone context", http.StatusBadRequest)
@@ -123,6 +133,36 @@ func (s *Server) createLine(w http.ResponseWriter, r *http.Request, input sipTru
 	if !s.checkLineInput(w, r, &input) {
 		return
 	}
+	gatewayID, port := input.GatewayID, 0
+	if input.Port != nil {
+		port = *input.Port
+	}
+	if gatewayID == "" && input.Port == nil {
+		var err error
+		if gatewayID, port, err = s.extensions.FreePort(r.Context(), tenant.ID); err != nil {
+			s.log.Warn("find a free gateway port failed", zap.Error(err))
+			http.Error(w, "unable to create the line", http.StatusInternalServerError)
+			return
+		}
+	} else if !uuidPattern.MatchString(gatewayID) {
+		http.Error(w, "choose a gateway and one of its ports", http.StatusBadRequest)
+		return
+	} else {
+		gateway, err := s.extensions.GetGateway(r.Context(), tenant.ID, gatewayID)
+		if errors.Is(err, sql.ErrNoRows) {
+			http.Error(w, "that gateway does not exist", http.StatusBadRequest)
+			return
+		}
+		if err != nil {
+			s.log.Warn("load gateway failed", zap.Error(err))
+			http.Error(w, "unable to create the line", http.StatusInternalServerError)
+			return
+		}
+		if port < 1 || port > gateway.Ports {
+			http.Error(w, fmt.Sprintf("that gateway has ports 1 to %d", gateway.Ports), http.StatusBadRequest)
+			return
+		}
+	}
 	user, err := newLineUser()
 	var ciphertext []byte
 	if err == nil {
@@ -134,12 +174,11 @@ func (s *Server) createLine(w http.ResponseWriter, r *http.Request, input sipTru
 		return
 	}
 	created, err := s.extensions.CreateSIPTrunk(r.Context(), tenant.ID, extensions.SIPTrunk{
-		Name: input.Name, Provider: lineProvider, AuthType: "credentials", AuthUsername: user, InboundNumber: input.InboundNumber,
+		Name: input.Name, Provider: lineProvider, AuthType: "credentials", AuthUsername: user, InboundNumber: input.InboundNumber, GatewayID: gatewayID, Port: port,
 	}, ciphertext)
 	if err != nil {
 		var pqErr *pq.Error
-		if errors.As(err, &pqErr) && pqErr.Code == "23505" {
-			http.Error(w, "a SIP trunk with that name already exists", http.StatusConflict)
+		if errors.As(err, &pqErr) && writeLineConflict(w, pqErr) {
 			return
 		}
 		s.log.Warn("create line failed", zap.Error(err))
@@ -159,15 +198,42 @@ func (s *Server) createLine(w http.ResponseWriter, r *http.Request, input sipTru
 	_ = json.NewEncoder(w).Encode(created)
 }
 
+// writeLineConflict answers the constraint failures a client can cause.
+func writeLineConflict(w http.ResponseWriter, err *pq.Error) bool {
+	switch {
+	case err.Constraint == "sip_trunks_gateway_port_unique":
+		http.Error(w, "that port already has a line", http.StatusConflict)
+	case err.Constraint == "sip_trunks_gateway_fkey":
+		http.Error(w, "that gateway does not exist", http.StatusBadRequest)
+	case err.Code == "23505":
+		http.Error(w, "a line with that name already exists", http.StatusConflict)
+	default:
+		return false
+	}
+	return true
+}
+
 func (s *Server) updateLine(w http.ResponseWriter, r *http.Request, line extensions.Line, input sipTrunkInput) {
 	if !s.checkLineInput(w, r, &input) {
 		return
 	}
+	port := 0
+	if input.Port != nil {
+		gateway, err := s.extensions.LineGateway(r.Context(), requestTenant(r).Tenant.ID, line.ID)
+		if err != nil {
+			s.log.Warn("load the line's gateway failed", zap.Error(err))
+			http.Error(w, "unable to update the line", http.StatusInternalServerError)
+			return
+		}
+		if port = *input.Port; port < 1 || port > gateway.Ports {
+			http.Error(w, fmt.Sprintf("that gateway has ports 1 to %d", gateway.Ports), http.StatusBadRequest)
+			return
+		}
+	}
 	tenant := requestTenant(r).Tenant
-	err := s.extensions.UpdateLine(r.Context(), tenant.ID, line.ID, input.Name, input.InboundNumber)
+	err := s.extensions.UpdateLine(r.Context(), tenant.ID, line.ID, input.Name, input.InboundNumber, port)
 	var pqErr *pq.Error
-	if errors.As(err, &pqErr) && pqErr.Code == "23505" {
-		http.Error(w, "a SIP trunk with that name already exists", http.StatusConflict)
+	if errors.As(err, &pqErr) && writeLineConflict(w, pqErr) {
 		return
 	}
 	if err != nil {
@@ -252,7 +318,7 @@ func (s *Server) lineRequest(w http.ResponseWriter, r *http.Request, requireTLS 
 	case !isLine:
 		http.NotFound(w, r)
 	case !s.cfg.AsteriskRealtime.TenantContexts:
-		http.Error(w, "GXW4108 lines need ASTERISK_TENANT_CONTEXTS", http.StatusConflict)
+		http.Error(w, "PSTN gateway lines need ASTERISK_TENANT_CONTEXTS", http.StatusConflict)
 	case !s.declaresContexts() || s.secretBox == nil:
 		http.Error(w, "lines are not configured", http.StatusServiceUnavailable)
 	default:
@@ -328,11 +394,14 @@ type sipTrunkInput struct {
 	AuthType      string `json:"authType"`
 	AuthUsername  string `json:"authUsername"`
 	Password      string `json:"password"`
-	// InboundNumber is where a GXW4108 line's incoming calls ring.
+	// InboundNumber is where a PSTN gateway line's incoming calls ring.
 	InboundNumber string `json:"inboundNumber"`
+	// GatewayID and Port place a line. Without them it takes the first free port.
+	GatewayID string `json:"gatewayId"`
+	Port      *int   `json:"port"`
 }
 
-// isLine reports whether the request asks for a GXW4108 line.
+// isLine reports whether the request asks for a PSTN gateway line.
 func (in sipTrunkInput) isLine() bool {
 	return strings.EqualFold(strings.TrimSpace(in.Provider), lineProvider)
 }
@@ -391,6 +460,8 @@ func (s *Server) createSIPTrunk(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	s.asteriskMu.Lock()
+	defer s.asteriskMu.Unlock()
 	created, err := s.extensions.CreateSIPTrunk(r.Context(), requestTenant(r).Tenant.ID, trunk, secretCiphertext)
 	if err != nil {
 		var pqErr *pq.Error
@@ -401,6 +472,15 @@ func (s *Server) createSIPTrunk(w http.ResponseWriter, r *http.Request) {
 		s.log.Warn("create SIP trunk failed", zap.Error(err))
 		http.Error(w, "unable to create SIP trunk", http.StatusInternalServerError)
 		return
+	}
+	tenant := requestTenant(r).Tenant
+	s.tryPublishCarriers(r.Context(), tenant)
+	if carriers, err := s.extensions.Carriers(r.Context(), tenant.ID); err == nil {
+		for _, carrier := range carriers {
+			if carrier.ID == created.ID {
+				created.ProvisioningState = carrier.State
+			}
+		}
 	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusCreated)
@@ -434,7 +514,7 @@ func (s *Server) updateSIPTrunk(w http.ResponseWriter, r *http.Request) {
 	// A line has generated credentials and a destination; other trunks have
 	// neither, so one cannot turn into the other.
 	if provider := strings.TrimSpace(input.Provider); (isLine && provider != "" && !input.isLine()) || (!isLine && input.isLine()) {
-		http.Error(w, "a trunk cannot be changed to or from a GXW4108 line; delete it and add the other", http.StatusConflict)
+		http.Error(w, "a trunk cannot be changed to or from a PSTN gateway line; delete it and add the other", http.StatusConflict)
 		return
 	}
 	if isLine {
@@ -476,6 +556,7 @@ func (s *Server) updateSIPTrunk(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
+	s.tryPublishCarriers(r.Context(), requestTenant(r).Tenant)
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -509,6 +590,9 @@ func (s *Server) deleteSIPTrunk(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	if !isLine && !s.removeCarrier(w, r, trunkID) {
+		return
+	}
 	deleted, err := s.extensions.DeleteSIPTrunk(r.Context(), tenant.ID, trunkID)
 	if err != nil {
 		s.log.Warn("delete SIP trunk failed", zap.Error(err))
@@ -534,7 +618,7 @@ func (s *Server) prepareSIPTrunk(input sipTrunkInput, requirePassword bool) (ext
 	input.AuthType = strings.ToLower(strings.TrimSpace(input.AuthType))
 	input.AuthUsername = strings.TrimSpace(input.AuthUsername)
 	if input.InboundNumber != "" {
-		return extensions.SIPTrunk{}, errors.New("only a GXW4108 line has an inbound number")
+		return extensions.SIPTrunk{}, errors.New("only a PSTN gateway line has an inbound number")
 	}
 	if input.Name == "" || len(input.Name) > 100 {
 		return extensions.SIPTrunk{}, errors.New("trunk name must be 1–100 characters")
@@ -590,9 +674,11 @@ func (s *Server) syncTrunks(ctx context.Context, tenant extensions.Tenant) error
 
 // syncTrunksWithout does the same as though the line removedID were gone.
 func (s *Server) syncTrunksWithout(ctx context.Context, tenant extensions.Tenant, removedID string) error {
+	// Flows ring the same extensions, so they change with them.
+	flowErr := s.writeFlows(ctx, tenant)
 	written, err := s.writeTrunks(ctx, tenant, removedID)
 	if err != nil {
-		return err
+		return errors.Join(flowErr, err)
 	}
 	// The rows are written, so a line that cannot be restored is no failure.
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), revocationTimeout)
@@ -600,7 +686,7 @@ func (s *Server) syncTrunksWithout(ctx context.Context, tenant extensions.Tenant
 	if err := s.restoreLines(ctx, tenant, written); err != nil {
 		s.log.Warn("restore lines failed", zap.Error(err))
 	}
-	return nil
+	return flowErr
 }
 
 // writeTrunks writes the dialplan of the published lines, without the line
@@ -677,6 +763,13 @@ func (s *Server) publishLines(ctx context.Context, tenant extensions.Tenant, lin
 // inboundApps copies the destination number's route for a line. Without a usable
 // route the line hangs up.
 func (s *Server) inboundApps(ctx context.Context, tenant extensions.Tenant, line extensions.Line) ([]dialplan.Application, error) {
+	flow, found, err := s.extensions.FlowByNumber(ctx, tenant.ID, line.InboundNumber)
+	if err != nil {
+		return nil, err
+	}
+	if found {
+		return dialplan.FlowInboundApps(line.Username, tenant.Number, flow.Key)
+	}
 	route, err := s.extensions.GetDialplanRoute(ctx, tenant.ID, s.linePhoneContext(tenant), line.InboundNumber)
 	if errors.Is(err, sql.ErrNoRows) {
 		return dialplan.InboundApps(line.Username, nil)

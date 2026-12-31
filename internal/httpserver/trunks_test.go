@@ -23,7 +23,7 @@ func (w *contextWorld) seedLine(tenantID, name, user, number string) string {
 		w.t.Fatal(err)
 	}
 	return w.value(`INSERT INTO sip_trunks(tenant_id,name,provider,sip_domain,auth_type,auth_username,secret_ciphertext,inbound_number,provisioning_state)
-		VALUES($1,$2,'gxw4108','','credentials',$3,$4,$5,'active') RETURNING id::text`, tenantID, name, user, sealed, number)
+		VALUES($1,$2,'pstn','','credentials',$3,$4,$5,'active') RETURNING id::text`, tenantID, name, user, sealed, number)
 }
 
 func (w *contextWorld) rows(contextName, exten string) string {
@@ -248,7 +248,7 @@ func lineWorld(t *testing.T) *contextWorld {
 func (w *contextWorld) addLine(who person, tenantID, name string) extensions.SIPTrunk {
 	w.t.Helper()
 	var out extensions.SIPTrunk
-	body := w.want(201, who, "POST", "/v1/sip-trunks", tenantID, `{"name":"`+name+`","provider":"gxw4108","inboundNumber":"2001"}`)
+	body := w.want(201, who, "POST", "/v1/sip-trunks", tenantID, `{"name":"`+name+`","provider":"pstn","inboundNumber":"2001"}`)
 	if err := json.Unmarshal([]byte(body), &out); err != nil {
 		w.t.Fatal(err)
 	}
@@ -283,7 +283,7 @@ func (w *contextWorld) storedLinePassword(id string) string {
 
 func TestCreateLineRegistersIt(t *testing.T) {
 	w := lineWorld(t)
-	raw := w.want(201, w.alice, "POST", "/v1/sip-trunks", w.a, `{"name":"Front","provider":"gxw4108","inboundNumber":"2001"}`)
+	raw := w.want(201, w.alice, "POST", "/v1/sip-trunks", w.a, `{"name":"Front","provider":"pstn","inboundNumber":"2001"}`)
 	var line extensions.SIPTrunk
 	if err := json.Unmarshal([]byte(raw), &line); err != nil {
 		t.Fatal(err)
@@ -321,20 +321,20 @@ func TestCreateLineRegistersIt(t *testing.T) {
 func TestLineCredentialsIgnoreClientInput(t *testing.T) {
 	w := lineWorld(t)
 	for _, extra := range []string{`"sipDomain":"sip.example.test"`, `"outboundProxy":"p.example.test"`, `"authType":"ip_acl"`, `"authUsername":"echopbx_2001"`, `"password":"a-long-enough-password"`} {
-		w.want(400, w.alice, "POST", "/v1/sip-trunks", w.a, `{"name":"Front","provider":"gxw4108","inboundNumber":"2001",`+extra+`}`)
+		w.want(400, w.alice, "POST", "/v1/sip-trunks", w.a, `{"name":"Front","provider":"pstn","inboundNumber":"2001",`+extra+`}`)
 	}
 	// The destination has to be a routed number of the tenant that stays put.
-	w.want(400, w.alice, "POST", "/v1/sip-trunks", w.a, `{"name":"Front","provider":"gxw4108"}`)
-	w.want(400, w.alice, "POST", "/v1/sip-trunks", w.a, `{"name":"Front","provider":"gxw4108","inboundNumber":"2999"}`)
-	w.want(400, w.alice, "POST", "/v1/sip-trunks", w.a, `{"name":"Front","provider":"gxw4108","inboundNumber":"_9X."}`)
+	w.want(400, w.alice, "POST", "/v1/sip-trunks", w.a, `{"name":"Front","provider":"pstn"}`)
+	w.want(400, w.alice, "POST", "/v1/sip-trunks", w.a, `{"name":"Front","provider":"pstn","inboundNumber":"2999"}`)
+	w.want(400, w.alice, "POST", "/v1/sip-trunks", w.a, `{"name":"Front","provider":"pstn","inboundNumber":"_9X."}`)
 	w.want(200, w.alice, "PUT", "/v1/dialplan/echopbx-internal/9", w.a, `{"steps":[{"kind":"goto","context":"echopbx-internal","extension":"2001","priority":"1"}]}`)
-	w.want(400, w.alice, "POST", "/v1/sip-trunks", w.a, `{"name":"Front","provider":"gxw4108","inboundNumber":"9"}`)
+	w.want(400, w.alice, "POST", "/v1/sip-trunks", w.a, `{"name":"Front","provider":"pstn","inboundNumber":"9"}`)
 	w.want(400, w.alice, "POST", "/v1/sip-trunks", w.a, `{"name":"Front","sipDomain":"sip.example.test","inboundNumber":"2001"}`)
 	if got := w.value(`SELECT count(*)::text FROM sip_trunks`); got != "0" {
 		t.Errorf("%s trunks were created", got)
 	}
 	w.addLine(w.alice, w.a, "Front")
-	w.want(409, w.alice, "POST", "/v1/sip-trunks", w.a, `{"name":"Front","provider":"gxw4108","inboundNumber":"2001"}`)
+	w.want(409, w.alice, "POST", "/v1/sip-trunks", w.a, `{"name":"Front","provider":"pstn","inboundNumber":"2001"}`)
 }
 
 func TestAGenericTrunkCannotBecomeALine(t *testing.T) {
@@ -343,7 +343,7 @@ func TestAGenericTrunkCannotBecomeALine(t *testing.T) {
 	if err := json.Unmarshal([]byte(w.want(201, w.alice, "POST", "/v1/sip-trunks", w.a, `{"name":"Carrier","sipDomain":"sip.example.test"}`)), &trunk); err != nil {
 		t.Fatal(err)
 	}
-	w.want(409, w.alice, "PUT", "/v1/sip-trunks/"+trunk.ID, w.a, `{"name":"Carrier","provider":"gxw4108","inboundNumber":"2001"}`)
+	w.want(409, w.alice, "PUT", "/v1/sip-trunks/"+trunk.ID, w.a, `{"name":"Carrier","provider":"pstn","inboundNumber":"2001"}`)
 	w.want(400, w.alice, "PUT", "/v1/sip-trunks/"+trunk.ID, w.a, `{"name":"Carrier","sipDomain":"sip.example.test","inboundNumber":"2001"}`)
 	w.want(404, w.alice, "POST", "/v1/sip-trunks/"+trunk.ID+"/sip-account", w.a, "")
 	w.want(404, w.alice, "POST", "/v1/sip-trunks/"+trunk.ID+"/provision", w.a, "")
@@ -356,7 +356,7 @@ func TestAGenericTrunkCannotBecomeALine(t *testing.T) {
 	if got := w.rows("echopbx-t001-inbound", line.AuthUsername); !strings.Contains(got, "Answer") || strings.Contains(got, "Dial") {
 		t.Errorf("inbound after the change:\n%s", got)
 	}
-	if got := w.value(`SELECT concat_ws(' ',name,inbound_number,provider,auth_username) FROM sip_trunks WHERE id=$1`, line.ID); got != "Gate 9 gxw4108 "+line.AuthUsername {
+	if got := w.value(`SELECT concat_ws(' ',name,inbound_number,provider,auth_username) FROM sip_trunks WHERE id=$1`, line.ID); got != "Gate 9 pstn "+line.AuthUsername {
 		t.Errorf("stored: %s", got)
 	}
 }

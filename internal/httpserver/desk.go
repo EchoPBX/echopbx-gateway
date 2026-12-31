@@ -96,6 +96,10 @@ func (s *Server) recordMyCall(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	number, err := extensions.NormalizeDialNumber(body.RemoteNumber)
+	// A caller may hide their number; the call still belongs in the history.
+	if body.RemoteNumber == "anonymous" && body.Direction == "incoming" {
+		number, err = body.RemoteNumber, nil
+	}
 	if err != nil || !uuidPattern.MatchString(body.ExtensionID) || !extensions.ValidCallDirection(body.Direction) || !extensions.ValidCallDisposition(body.Disposition) {
 		http.Error(w, "enter a valid call record", http.StatusBadRequest)
 		return

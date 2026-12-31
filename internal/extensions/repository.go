@@ -46,8 +46,11 @@ type SIPTrunk struct {
 	HasCredentials    bool   `json:"hasCredentials"`
 	Enabled           bool   `json:"enabled"`
 	ProvisioningState string `json:"provisioningState"`
-	// InboundNumber is where a GXW4108 line's incoming calls ring; empty for other trunks.
+	// InboundNumber is where a PSTN gateway line's incoming calls ring; empty for other trunks.
 	InboundNumber string `json:"inboundNumber,omitempty"`
+	// GatewayID and Port are the PSTN gateway and the port a line sits on.
+	GatewayID string `json:"gatewayId,omitempty"`
+	Port      int    `json:"port,omitempty"`
 }
 
 type ProvisioningData struct {
@@ -430,7 +433,7 @@ func (r *Repository) AssignedSoftphoneCredential(ctx context.Context, tenantID, 
 }
 
 func (r *Repository) ListSIPTrunks(ctx context.Context, tenantID string) ([]SIPTrunk, error) {
-	rows, err := r.db.QueryContext(ctx, `SELECT id::text,name,provider,sip_domain,outbound_proxy,auth_type,auth_username,secret_ciphertext IS NOT NULL,enabled,provisioning_state,inbound_number FROM sip_trunks WHERE tenant_id=$1::uuid ORDER BY name`, tenantID)
+	rows, err := r.db.QueryContext(ctx, `SELECT id::text,name,provider,sip_domain,outbound_proxy,auth_type,auth_username,secret_ciphertext IS NOT NULL,enabled,provisioning_state,inbound_number,COALESCE(gateway_id::text,''),COALESCE(port,0) FROM sip_trunks WHERE tenant_id=$1::uuid ORDER BY name`, tenantID)
 	if err != nil {
 		return nil, err
 	}
@@ -438,7 +441,7 @@ func (r *Repository) ListSIPTrunks(ctx context.Context, tenantID string) ([]SIPT
 	out := make([]SIPTrunk, 0)
 	for rows.Next() {
 		var trunk SIPTrunk
-		if err := rows.Scan(&trunk.ID, &trunk.Name, &trunk.Provider, &trunk.SIPDomain, &trunk.OutboundProxy, &trunk.AuthType, &trunk.AuthUsername, &trunk.HasCredentials, &trunk.Enabled, &trunk.ProvisioningState, &trunk.InboundNumber); err != nil {
+		if err := rows.Scan(&trunk.ID, &trunk.Name, &trunk.Provider, &trunk.SIPDomain, &trunk.OutboundProxy, &trunk.AuthType, &trunk.AuthUsername, &trunk.HasCredentials, &trunk.Enabled, &trunk.ProvisioningState, &trunk.InboundNumber, &trunk.GatewayID, &trunk.Port); err != nil {
 			return nil, err
 		}
 		out = append(out, trunk)
@@ -447,7 +450,7 @@ func (r *Repository) ListSIPTrunks(ctx context.Context, tenantID string) ([]SIPT
 }
 
 func (r *Repository) CreateSIPTrunk(ctx context.Context, tenantID string, trunk SIPTrunk, secretCiphertext []byte) (SIPTrunk, error) {
-	err := r.db.QueryRowContext(ctx, `INSERT INTO sip_trunks(name,provider,sip_domain,outbound_proxy,auth_type,auth_username,secret_ciphertext,inbound_number,tenant_id) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9::uuid) RETURNING id::text,name,provider,sip_domain,outbound_proxy,auth_type,auth_username,secret_ciphertext IS NOT NULL,enabled,provisioning_state,inbound_number`, trunk.Name, trunk.Provider, trunk.SIPDomain, trunk.OutboundProxy, trunk.AuthType, trunk.AuthUsername, nullableBytes(secretCiphertext), trunk.InboundNumber, tenantID).Scan(&trunk.ID, &trunk.Name, &trunk.Provider, &trunk.SIPDomain, &trunk.OutboundProxy, &trunk.AuthType, &trunk.AuthUsername, &trunk.HasCredentials, &trunk.Enabled, &trunk.ProvisioningState, &trunk.InboundNumber)
+	err := r.db.QueryRowContext(ctx, `INSERT INTO sip_trunks(name,provider,sip_domain,outbound_proxy,auth_type,auth_username,secret_ciphertext,inbound_number,tenant_id,gateway_id,port) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9::uuid,NULLIF($10,'')::uuid,NULLIF($11,0)) RETURNING id::text,name,provider,sip_domain,outbound_proxy,auth_type,auth_username,secret_ciphertext IS NOT NULL,enabled,provisioning_state,inbound_number,COALESCE(gateway_id::text,''),COALESCE(port,0)`, trunk.Name, trunk.Provider, trunk.SIPDomain, trunk.OutboundProxy, trunk.AuthType, trunk.AuthUsername, nullableBytes(secretCiphertext), trunk.InboundNumber, tenantID, trunk.GatewayID, trunk.Port).Scan(&trunk.ID, &trunk.Name, &trunk.Provider, &trunk.SIPDomain, &trunk.OutboundProxy, &trunk.AuthType, &trunk.AuthUsername, &trunk.HasCredentials, &trunk.Enabled, &trunk.ProvisioningState, &trunk.InboundNumber, &trunk.GatewayID, &trunk.Port)
 	return trunk, err
 }
 

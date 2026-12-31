@@ -237,6 +237,15 @@ func (s *Server) saveDialplanRoute(w http.ResponseWriter, r *http.Request) {
 	}
 	s.asteriskMu.Lock()
 	defer s.asteriskMu.Unlock()
+	if contextName == s.linePhoneContext(tenant) {
+		if _, found, err := s.extensions.FlowByNumber(r.Context(), tenant.ID, extension); err != nil {
+			s.writeDialplanError(w, err)
+			return
+		} else if found {
+			http.Error(w, "a call flow has that number", http.StatusConflict)
+			return
+		}
+	}
 	line, rung, err := s.lineRinging(r.Context(), tenant, contextName, extension)
 	if err != nil {
 		s.writeDialplanError(w, err)
@@ -491,6 +500,10 @@ func (s *Server) asteriskGroups(ctx context.Context) ([]asteriskGroup, string, e
 		}
 		// The outside-call patterns are generated for the lines, not routes of the tenant.
 		if rule.Context == s.cfg.AsteriskRealtime.PJSIPContext && dialplan.ReservedExtension(rule.Extension) {
+			continue
+		}
+		// A flow's number jumps into the flow context; it is edited as a flow.
+		if isFlowJump(rule.App, rule.AppData) {
 			continue
 		}
 		// Calls between tenants are generated too, in every phone context.

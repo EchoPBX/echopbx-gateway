@@ -13,8 +13,8 @@ func TestLinesAndOutsideCallersStayInTheirTenant(t *testing.T) {
 	b := d.tenant("Bravo").ID
 
 	secret := []byte{1, 2, 3}
-	mustExec(t, d.migrator, `INSERT INTO sip_trunks(tenant_id,name,provider,sip_domain,auth_type,auth_username,secret_ciphertext) VALUES($1,'Line A','gxw4108','','credentials','8000000001',$2)`, a, secret)
-	mustExec(t, d.migrator, `INSERT INTO sip_trunks(tenant_id,name,provider,sip_domain,auth_type,auth_username,secret_ciphertext) VALUES($1,'Line B','gxw4108','','credentials','8000000002',$2)`, b, secret)
+	mustExec(t, d.migrator, `INSERT INTO sip_trunks(tenant_id,name,provider,sip_domain,auth_type,auth_username,secret_ciphertext) VALUES($1,'Line A','pstn','','credentials','8000000001',$2)`, a, secret)
+	mustExec(t, d.migrator, `INSERT INTO sip_trunks(tenant_id,name,provider,sip_domain,auth_type,auth_username,secret_ciphertext) VALUES($1,'Line B','pstn','','credentials','8000000002',$2)`, b, secret)
 	mustExec(t, d.migrator, `INSERT INTO sip_trunks(tenant_id,name,provider,sip_domain,auth_type) VALUES($1,'Plain trunk','generic','sip.example.test','ip_acl')`, a)
 
 	extA := d.extension(a, "2001", "echopbx_2001")
@@ -51,6 +51,6 @@ func TestLinesAndOutsideCallersStayInTheirTenant(t *testing.T) {
 		}
 	}
 
-	_, err = d.migrator.Exec(`INSERT INTO sip_trunks(tenant_id,name,provider,sip_domain,auth_type,auth_username,secret_ciphertext) VALUES($1,'Duplicate line','gxw4108','','credentials','8000000001',$2)`, b, secret)
+	_, err = d.migrator.Exec(`INSERT INTO sip_trunks(tenant_id,name,provider,sip_domain,auth_type,auth_username,secret_ciphertext) VALUES($1,'Duplicate line','pstn','','credentials','8000000001',$2)`, b, secret)
 	wantPQ(t, err, "23505")
 }

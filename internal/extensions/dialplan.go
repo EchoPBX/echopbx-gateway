@@ -22,6 +22,10 @@ var tenantContextPattern = regexp.MustCompile(`^echopbx-t[0-9]{3}-`)
 // Asterisk has one namespace: every tenant but the first is confined to
 // echopbx-t<NNN>-, and tenant 1 stays out of those.
 func DialplanContextNameAllowed(tenantNumber int, name string) bool {
+	// Flow contexts are generated, like inbound ones.
+	if dialplan.IsFlowContext(name) {
+		return false
+	}
 	// Inbound contexts hold the copies of destination routes that EchoPBX writes
 	// for lines; no tenant owns one by name.
 	if dialplan.IsInboundContext(name) {
@@ -108,9 +112,9 @@ func (r *Repository) DeleteDialplanContext(ctx context.Context, tenantID, name s
 
 // AsteriskContextNames lists every tenant's dialplan contexts, plus the phone
 // context of each tenant after the first whether or not it has routes yet, and
-// the inbound context of every tenant that has a GXW4108 line.
+// the inbound context of every tenant that has a PSTN gateway line.
 func (r *Repository) AsteriskContextNames(ctx context.Context) ([]string, error) {
-	rows, err := r.db.QueryContext(ctx, `SELECT name FROM dialplan_contexts UNION SELECT 'echopbx-t' || lpad(number::text,3,'0') || '-internal' FROM tenants WHERE number>1 UNION SELECT 'echopbx-t' || lpad(t.number::text,3,'0') || '-inbound' FROM tenants t WHERE EXISTS (SELECT 1 FROM sip_trunks s WHERE s.tenant_id=t.id AND s.provider='gxw4108') ORDER BY 1`)
+	rows, err := r.db.QueryContext(ctx, `SELECT name FROM dialplan_contexts UNION SELECT 'echopbx-t' || lpad(number::text,3,'0') || '-internal' FROM tenants WHERE number>1 UNION SELECT 'echopbx-t' || lpad(t.number::text,3,'0') || '-inbound' FROM tenants t WHERE EXISTS (SELECT 1 FROM sip_trunks s WHERE s.tenant_id=t.id AND s.provider='pstn') UNION SELECT 'echopbx-t' || lpad(t.number::text,3,'0') || '-flows' FROM tenants t WHERE EXISTS (SELECT 1 FROM call_flows f WHERE f.tenant_id=t.id) ORDER BY 1`)
 	if err != nil {
 		return nil, err
 	}

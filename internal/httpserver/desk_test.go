@@ -31,6 +31,8 @@ func TestOwnCallRecordRejectsInvalidInputBeforeStorage(t *testing.T) {
 		{"unknown disposition", strings.Replace(valid, "answered", "busy", 1), http.StatusBadRequest},
 		{"ended before it started", strings.Replace(valid, `"endedAt":"`+ended, `"endedAt":"`+tooEarly, 1), http.StatusBadRequest},
 		{"valid record still needs the database", valid, http.StatusServiceUnavailable},
+		{"a caller who hid their number is recorded", strings.Replace(strings.Replace(valid, "8000", "anonymous", 1), "outgoing", "incoming", 1), http.StatusServiceUnavailable},
+		{"nobody can be called without a number", strings.Replace(valid, "8000", "anonymous", 1), http.StatusBadRequest},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

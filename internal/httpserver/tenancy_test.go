@@ -56,6 +56,15 @@ func (f *fakeProjector) DeleteDialplan(_ context.Context, c, e string) error {
 	return nil
 }
 
+func (f *fakeProjector) ReplaceFlows(context.Context, string, map[string][]dialplan.Application) error {
+	return nil
+}
+
+func (f *fakeProjector) ProvisionCarrier(_ context.Context, c asteriskrealtime.Carrier) error {
+	f.writes = append(f.writes, "carrier "+c.ID)
+	return nil
+}
+
 func (f *fakeProjector) ReplaceLinks(_ context.Context, c string, routes map[string][]dialplan.Application) error {
 	f.writes = append(f.writes, "links "+c)
 	return nil

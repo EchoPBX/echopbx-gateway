@@ -91,15 +91,32 @@ func New(t *testing.T) *DB {
 // Migrate applies the tenant migration and everything after it.
 func (d *DB) Migrate(t *testing.T) *DB {
 	t.Helper()
+	d.MigrateBefore(t, "999")
+	return d
+}
+
+// MigrateBefore applies the tenant migration and those after it that sort before
+// stop, so a test can seed rows that a later migration must carry over.
+func (d *DB) MigrateBefore(t *testing.T, stop string) {
+	t.Helper()
 	// Default privileges must not be what grants access to the new tables: a
 	// superuser applying the migration would not have them.
 	mustExec(t, d.Migrator, `ALTER DEFAULT PRIVILEGES IN SCHEMA public REVOKE SELECT, INSERT, UPDATE, DELETE ON TABLES FROM echopbx_app`)
 	for _, file := range migrations(t) {
-		if filepath.Base(file) >= TenantMigration {
+		if name := filepath.Base(file); name >= TenantMigration && name < stop {
 			d.apply(t, file)
 		}
 	}
-	return d
+}
+
+// MigrateFrom applies the migrations from start on, after MigrateBefore(start).
+func (d *DB) MigrateFrom(t *testing.T, start string) {
+	t.Helper()
+	for _, file := range migrations(t) {
+		if filepath.Base(file) >= start {
+			d.apply(t, file)
+		}
+	}
 }
 
 func (d *DB) apply(t *testing.T, path string) {

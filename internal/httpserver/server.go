@@ -56,6 +56,8 @@ type Server struct {
 		DeleteDialplan(context.Context, string, string) error
 		ReplaceGenerated(context.Context, string, string, []dialplan.Application) error
 		ReplaceLinks(context.Context, string, map[string][]dialplan.Application) error
+		ReplaceFlows(context.Context, string, map[string][]dialplan.Application) error
+		ProvisionCarrier(context.Context, asteriskrealtime.Carrier) error
 		SyncContexts(context.Context, []string) error
 		DeleteTenantDialplan(context.Context, int) error
 		HasLineAccount(context.Context, string, string, string) (bool, error)
@@ -114,6 +116,8 @@ func (s *Server) SetRealtimeProjector(projector interface {
 	DeleteDialplan(context.Context, string, string) error
 	ReplaceGenerated(context.Context, string, string, []dialplan.Application) error
 	ReplaceLinks(context.Context, string, map[string][]dialplan.Application) error
+	ReplaceFlows(context.Context, string, map[string][]dialplan.Application) error
+	ProvisionCarrier(context.Context, asteriskrealtime.Carrier) error
 	SyncContexts(context.Context, []string) error
 	DeleteTenantDialplan(context.Context, int) error
 	HasLineAccount(context.Context, string, string, string) (bool, error)
@@ -198,6 +202,14 @@ func (s *Server) routes() {
 	s.r.Get("/v1/dialplan/{context}/{extension}", s.tenantRoute(s.getDialplanRoute))
 	s.r.Put("/v1/dialplan/{context}/{extension}", s.tenantRoute(s.saveDialplanRoute))
 	s.r.Delete("/v1/dialplan/{context}/{extension}", s.tenantRoute(s.deleteDialplanRoute))
+	s.r.Get("/v1/call-flows", s.tenantRoute(s.listFlows))
+	s.r.Post("/v1/call-flows", s.tenantRoute(s.saveFlow))
+	s.r.Put("/v1/call-flows/{flowID}", s.tenantRoute(s.saveFlow))
+	s.r.Delete("/v1/call-flows/{flowID}", s.tenantRoute(s.deleteFlow))
+	s.r.Get("/v1/gateways", s.tenantRoute(s.listGateways))
+	s.r.Post("/v1/gateways", s.tenantRoute(s.createGateway))
+	s.r.Put("/v1/gateways/{gatewayID}", s.tenantRoute(s.updateGateway))
+	s.r.Delete("/v1/gateways/{gatewayID}", s.tenantRoute(s.deleteGateway))
 	s.r.Get("/v1/sip-trunks", s.tenantRoute(s.listSIPTrunks))
 	s.r.Post("/v1/sip-trunks", s.tenantRoute(s.createSIPTrunk))
 	s.r.Put("/v1/sip-trunks/{trunkID}", s.tenantRoute(s.updateSIPTrunk))
@@ -286,7 +298,28 @@ func (s *Server) writeServiceStatus(w http.ResponseWriter, _ *http.Request) {
 
 func (s *Server) writePublicStatus(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]any{"state": "up", "service": "EchoPBX", "time": time.Now().UTC()})
+	_ = json.NewEncoder(w).Encode(map[string]any{"state": s.publicState(), "service": "EchoPBX", "time": time.Now().UTC()})
+}
+
+// publicState sums up the components in one word, so that everyone can be told
+// something is wrong without being told what EchoPBX is made of.
+func (s *Server) publicState() string {
+	if s.serviceStatus == nil {
+		return "up"
+	}
+	var components map[string]struct {
+		State string `json:"state"`
+	}
+	encoded, err := json.Marshal(s.serviceStatus())
+	if err != nil || json.Unmarshal(encoded, &components) != nil {
+		return "up"
+	}
+	for _, component := range components {
+		if component.State == "disconnected" || component.State == "unavailable" {
+			return "degraded"
+		}
+	}
+	return "up"
 }
 
 func (s *Server) writeSystemState(w http.ResponseWriter, r *http.Request) {
@@ -1108,7 +1141,7 @@ func proxyWebSocketPair(client, upstream *websocket.Conn, canPlaceCalls bool) {
 				done <- err
 				return
 			}
-			if src == client && !canPlaceCalls && isSIPInvite(payload) {
+			if src == client && !canPlaceCalls && startsCall(payload) {
 				if err := writeMessage(client, websocket.TextMessage, sipForbiddenResponse(payload)); err != nil {
 					done <- err
 					return
@@ -1133,6 +1166,13 @@ func proxyWebSocketPair(client, upstream *websocket.Conn, canPlaceCalls bool) {
 
 func isSIPInvite(payload []byte) bool {
 	return strings.HasPrefix(strings.ToUpper(strings.TrimSpace(string(payload))), "INVITE ")
+}
+
+// startsCall reports whether a request can ring a number: INVITE places a call,
+// REFER sends the other party of one somewhere else.
+func startsCall(payload []byte) bool {
+	method, _, _ := strings.Cut(strings.TrimSpace(string(payload)), " ")
+	return isSIPInvite(payload) || strings.EqualFold(method, "REFER")
 }
 
 func sipForbiddenResponse(request []byte) []byte {
@@ -1309,9 +1349,9 @@ func (s *Server) requireAdmin(w http.ResponseWriter, r *http.Request) bool {
 		permission = "users.manage"
 	case strings.HasPrefix(path, "/v1/extensions"):
 		permission = "extensions.manage"
-	case strings.HasPrefix(path, "/v1/dialplan"):
+	case strings.HasPrefix(path, "/v1/dialplan"), strings.HasPrefix(path, "/v1/call-flows"):
 		permission = "dialplans.manage"
-	case strings.HasPrefix(path, "/v1/sip-trunks"):
+	case strings.HasPrefix(path, "/v1/sip-trunks"), strings.HasPrefix(path, "/v1/gateways"):
 		permission = "trunks.manage"
 	}
 	if permission != "" {

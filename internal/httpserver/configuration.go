@@ -65,6 +65,13 @@ func (s *Server) createExtension(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	tenant := requestTenant(r).Tenant
+	if _, found, err := s.extensions.FlowByNumber(r.Context(), tenant.ID, input.Number); err != nil {
+		s.writeFlowError(w, err)
+		return
+	} else if found {
+		http.Error(w, "a call flow has that number", http.StatusConflict)
+		return
+	}
 	extension, err := s.extensions.CreateExtension(r.Context(), tenant.ID, input.Number, input.Name, ciphertext)
 	if err != nil {
 		var pqErr *pq.Error

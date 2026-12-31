@@ -9,7 +9,7 @@ import (
 	"strings"
 )
 
-// LineGroup is the Asterisk channel group that counts the calls on one GXW4108
+// LineGroup is the Asterisk channel group that counts the calls on one PSTN gateway
 // line. Only generated rows set it.
 const LineGroup = "echopbx-line"
 
@@ -31,7 +31,7 @@ var (
 	callerCheck = regexp.MustCompile(`^\$\["\$\{CHANNEL\(endpoint\)\}" = "([^"]+)"\]\?[0-9]+$`)
 )
 
-// InboundContext is the context where a tenant's GXW4108 lines deliver incoming calls.
+// InboundContext is the context where a tenant's PSTN gateway lines deliver incoming calls.
 func InboundContext(tenantNumber int) string {
 	return fmt.Sprintf("echopbx-t%03d-inbound", tenantNumber)
 }
@@ -189,12 +189,12 @@ func VerifyGenerated(contextName, extension string, apps []Application) error {
 		}
 	}
 	if IsInboundContext(contextName) {
-		return verifyInbound(extension, apps)
+		return verifyInbound(contextName, extension, apps)
 	}
 	return verifyOutbound(apps)
 }
 
-func verifyInbound(line string, apps []Application) error {
+func verifyInbound(contextName, line string, apps []Application) error {
 	if len(apps) < 2 {
 		return invalid("a line's inbound rows need at least a Set and a Hangup")
 	}
@@ -220,7 +220,11 @@ func verifyInbound(line string, apps []Application) error {
 				return invalid("a line's inbound row has unsupported characters")
 			}
 		case "Goto":
-			return ErrLineGoto
+			// The only jump a line makes is into a flow of its own tenant.
+			own := regexp.MustCompile("^" + strings.TrimSuffix(contextName, "inbound") + "flows,f[0-9]+,1$")
+			if !own.MatchString(app.AppData) {
+				return ErrLineGoto
+			}
 		default:
 			return invalid("a line cannot run the application " + app.App)
 		}
@@ -254,4 +258,16 @@ func verifyOutbound(apps []Application) error {
 		return invalid("outbound rows do not match the generator")
 	}
 	return nil
+}
+
+// FlowInboundApps sends one line's incoming calls into a flow.
+func FlowInboundApps(line string, tenantNumber, key int) ([]Application, error) {
+	if !lineUserPattern.MatchString(line) {
+		return nil, invalid("not a line SIP user")
+	}
+	return []Application{
+		{Priority: 1, App: "Set", AppData: "GROUP(" + LineGroup + ")=" + line},
+		{Priority: 2, App: "Goto", AppData: FlowJump(tenantNumber, key)},
+		{Priority: 3, App: "Hangup"},
+	}, nil
 }
