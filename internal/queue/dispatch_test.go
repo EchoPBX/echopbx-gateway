@@ -2,6 +2,7 @@ package queue
 
 import (
 	"fmt"
+	"math/rand"
 	"reflect"
 	"strings"
 	"testing"
@@ -135,10 +136,10 @@ func TestRingAllRingsEveryFreeMemberForTheHeadOnly(t *testing.T) {
 		want    []string
 	}{
 		{"head gets all free members, later callers get nothing", nil, nil, nil, []string{"h->101,102"}},
-		{"head still ringing blocks new members from ringing for later callers",
-			map[string]bool{"h": true}, map[string]bool{"101": true}, nil, nil},
-		{"a later caller already ringing also blocks the queue",
-			map[string]bool{"x": true}, map[string]bool{"101": true}, nil, nil},
+		{"head already ringing: a newly free member joins the head's ring",
+			map[string]bool{"h": true}, map[string]bool{"101": true}, nil, []string{"h->102"}},
+		{"a ringing later caller does not block the head",
+			map[string]bool{"x": true}, map[string]bool{"101": true}, nil, []string{"h->102"}},
 		{"no free member means no offer", nil, map[string]bool{"101": true, "102": true}, nil, nil},
 	}
 	for _, c := range cases {
@@ -154,6 +155,31 @@ func TestRingAllRingsEveryFreeMemberForTheHeadOnly(t *testing.T) {
 			}
 			checkOffers(t, w, c.want)
 		})
+	}
+}
+
+func TestQueueWithNoMembersOffersNothing(t *testing.T) {
+	for _, s := range []Strategy{StrategyRingAll, StrategyInOrder, StrategyRoundRobin, StrategyLongestIdle} {
+		t.Run(string(s), func(t *testing.T) {
+			w := baseWorld(s)
+			w.Turns = []Turn{turn("a", "q", 0, now.Add(-1*time.Minute))}
+			checkOffers(t, w, nil)
+			if p := Position(w, "a"); p != 1 {
+				t.Fatalf("Position(a) = %d, want 1", p)
+			}
+		})
+	}
+}
+
+func TestTurnOfUnknownQueueIsIgnored(t *testing.T) {
+	w := baseWorld(StrategyInOrder, mem("101"))
+	w.Turns = []Turn{
+		turn("ghost", "missing", 9, now.Add(-9*time.Minute)),
+		turn("a", "q", 0, now.Add(-1*time.Minute)),
+	}
+	checkOffers(t, w, []string{"a->101"})
+	if p := Position(w, "ghost"); p != 0 {
+		t.Fatalf("Position(ghost) = %d, want 0", p)
 	}
 }
 
@@ -399,9 +425,19 @@ func TestDispatchIsDeterministic(t *testing.T) {
 		turn("c", "q2", 0, now.Add(-1*time.Minute)),
 	}
 	first := describe(Dispatch(w))
+	rng := rand.New(rand.NewSource(1))
 	for i := 0; i < 20; i++ {
-		if got := describe(Dispatch(w)); !reflect.DeepEqual(got, first) {
-			t.Fatalf("run %d = %v, first run = %v", i, got, first)
+		shuffled := w
+		shuffled.Turns = append([]Turn(nil), w.Turns...)
+		rng.Shuffle(len(shuffled.Turns), func(a, b int) { shuffled.Turns[a], shuffled.Turns[b] = shuffled.Turns[b], shuffled.Turns[a] })
+		shuffled.Members = map[string][]Member{}
+		for qid, ms := range w.Members {
+			c := append([]Member(nil), ms...)
+			rng.Shuffle(len(c), func(a, b int) { c[a], c[b] = c[b], c[a] })
+			shuffled.Members[qid] = c
+		}
+		if got := describe(Dispatch(shuffled)); !reflect.DeepEqual(got, first) {
+			t.Fatalf("shuffle %d = %v, first run = %v", i, got, first)
 		}
 	}
 }

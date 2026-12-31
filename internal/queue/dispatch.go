@@ -41,15 +41,10 @@ type Offer struct {
 
 // Dispatch decides who is rung next. Callers are visited in one global order
 // (priority, arrival, ID), so a member on several queues goes to the best
-// caller among them. Each member is offered at most once per call.
+// caller among them. Each member is offered at most once per call. For ringall
+// only the queue's head caller is offered, whether or not it is already Offered.
 func Dispatch(w World) []Offer {
 	cs := callers(w)
-	queueRinging := map[string]bool{} // a caller of this queue already has a member ringing
-	for _, t := range cs {
-		if w.Offered[t.ID] {
-			queueRinging[t.QueueID] = true
-		}
-	}
 	claimed := map[string]bool{}
 	seenQueue := map[string]bool{}
 	cursor := map[string]string{} // roundrobin: last member picked per queue
@@ -62,9 +57,6 @@ func Dispatch(w World) []Offer {
 				continue
 			}
 			seenQueue[t.QueueID] = true
-			if queueRinging[t.QueueID] {
-				continue
-			}
 			var ids []string
 			for _, m := range sortedMembers(w, t.QueueID) {
 				if free(w, q, m) && !claimed[m.ExtensionID] {
