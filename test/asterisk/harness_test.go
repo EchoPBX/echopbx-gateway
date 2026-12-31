@@ -288,9 +288,26 @@ func newLab(t *testing.T) *lab {
 }
 
 // unsubscribeDevices drops the device state subscriptions an earlier test left:
-// they belong to the application and outlive its connection. Channel
-// subscriptions end with their channels.
+// they belong to the application name and come back with its next connection.
+// Asterisk only shows them while the application is connected (404 otherwise),
+// so this connects to look. Channel subscriptions end with their channels.
 func (l *lab) unsubscribeDevices(t *testing.T) {
+	t.Helper()
+	conn := listen(t, l.pbx)
+	var out struct {
+		DeviceNames []string `json:"device_names"`
+	}
+	l.pbx.call(t, "GET", "/applications/"+app, nil, &out)
+	for _, name := range out.DeviceNames {
+		l.pbx.call(t, "DELETE", "/applications/"+app+"/subscription", url.Values{"eventSource": {"deviceState:" + name}}, nil)
+	}
+	conn.drop()
+	// Gone before the test connects, so the old connection's end cannot take
+	// the new one with it.
+	eventually(t, "the application to disconnect", func() bool { return !l.connected(t) })
+}
+
+func (l *lab) connected(t *testing.T) bool {
 	t.Helper()
 	req, err := http.NewRequest("GET", l.pbx.base+"/ari/applications/"+app, nil)
 	if err != nil {
@@ -301,22 +318,8 @@ func (l *lab) unsubscribeDevices(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GET application: %v", err)
 	}
-	defer res.Body.Close()
-	if res.StatusCode == http.StatusNotFound {
-		return // nothing has connected yet
-	}
-	var out struct {
-		DeviceNames []string `json:"device_names"`
-	}
-	if res.StatusCode != http.StatusOK {
-		t.Fatalf("GET application: HTTP %d", res.StatusCode)
-	}
-	if err := json.NewDecoder(res.Body).Decode(&out); err != nil {
-		t.Fatalf("GET application: %v", err)
-	}
-	for _, name := range out.DeviceNames {
-		l.pbx.call(t, "DELETE", "/applications/"+app+"/subscription", url.Values{"eventSource": {"deviceState:" + name}}, nil)
-	}
+	_ = res.Body.Close()
+	return res.StatusCode != http.StatusNotFound
 }
 
 func (l *lab) hangupAll(t *testing.T) {
