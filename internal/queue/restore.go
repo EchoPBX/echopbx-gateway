@@ -153,7 +153,10 @@ func (e *Engine) queueByKey(tenant int, key string) (Config, bool) {
 func (e *Engine) reconnected() {
 	e.cancelLegs(func(*leg) bool { return true })
 	for _, c := range e.turns {
-		c.check = true // what is in memory is still served meanwhile
+		c.check = true
+		// Waiting callers are still served meanwhile. In or out of a branch,
+		// one may have been connected while nothing was being heard.
+		c.unsure = c.unsure || c.State == TurnBranch || c.State == TurnConnecting
 	}
 	e.pending = true
 	e.restore()
@@ -165,6 +168,10 @@ func (e *Engine) reconnected() {
 func (e *Engine) restore() {
 	if err := e.readQueues(); err != nil {
 		e.log.Error("restore queues", zap.Error(err))
+		// Changes made while disconnected are never sent.
+		for queueID := range e.members {
+			e.refreshDevices(queueID)
+		}
 		return
 	}
 	// One queue's members must not hold up the others.

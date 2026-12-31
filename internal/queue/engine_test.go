@@ -1542,3 +1542,37 @@ func TestACallerWhoMayBeTalkingIsHeldBackUntilMatched(t *testing.T) {
 	h.tick(time.Second)
 	h.wantTurn("c1", TurnConnected, "")
 }
+
+// The branch may have connected the caller while nothing was being heard.
+func TestABranchCallerIsNotRungForUntilMatchedAfterAReconnect(t *testing.T) {
+	h := newHarness(t, after(60), member("2001"))
+	h.device("ep2001", DeviceInUse)
+	h.enter("c1")
+	h.tick(60 * time.Second)
+	h.pbx.do(func() { h.pbx.channelsErr = errors.New("ari down") })
+	h.post(Connected{})
+	h.device("ep2001", DeviceNotInUse)
+	h.want("ring ep2001", 0)
+	h.pbx.do(func() { h.pbx.channelsErr = nil })
+	h.tick(time.Second)
+	h.want("ring ep2001", 1)
+}
+
+func TestAPulledCallerIsNotRungForUntilMatchedAfterAReconnect(t *testing.T) {
+	h, _ := branchAndAnswer(t, nil)
+	h.pbx.do(func() { h.pbx.channelsErr = errors.New("ari down") })
+	h.post(Connected{})
+	h.tick(10 * time.Second) // the pull-back runs out
+	h.tick(10 * time.Second) // and the member may be rung again
+	h.want("ring ep2001", 1)
+}
+
+func TestDeviceStatesAreReadAgainEvenWhenTheQueuesCannotBe(t *testing.T) {
+	h := newHarness(t, nil, member("2001"))
+	h.device("ep2001", DeviceInUse)
+	h.enter("c1")
+	h.pbx.do(func() { h.pbx.devices["ep2001"] = DeviceNotInUse }) // unheard
+	h.store.do(func() { h.store.queuesErr = errors.New("db down") })
+	h.post(Connected{})
+	h.want("ring ep2001", 1)
+}
