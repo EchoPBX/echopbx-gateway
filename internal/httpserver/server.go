@@ -11,12 +11,14 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/EchoPBX/echopbx-gateway/internal/asteriskrealtime"
 	"github.com/EchoPBX/echopbx-gateway/internal/config"
+	"github.com/EchoPBX/echopbx-gateway/internal/dialplan"
 	"github.com/EchoPBX/echopbx-gateway/internal/extensions"
 	"github.com/EchoPBX/echopbx-gateway/internal/jwt"
 	"github.com/EchoPBX/echopbx-gateway/internal/oidc"
@@ -38,19 +40,33 @@ type Server struct {
 	serviceStatus      func() any
 	extensions         *extensions.Repository
 	assignedExtensions interface {
-		AssignedForUser(context.Context, string, string) (extensions.Extension, error)
-		ListProvisionedForUser(context.Context, string) ([]extensions.Extension, error)
+		AssignedForUser(context.Context, string, string, string) (extensions.Extension, error)
+		ListProvisionedForUser(context.Context, string, string) ([]extensions.Extension, error)
 	}
 	softphoneCredentials interface {
-		AssignedSoftphoneCredential(context.Context, string, string) (extensions.Extension, extensions.SoftphoneCredential, error)
+		AssignedSoftphoneCredential(context.Context, string, string, string) (extensions.Extension, extensions.SoftphoneCredential, error)
 	}
 	realtimeProjector interface {
 		ProvisionEndpoint(context.Context, asteriskrealtime.Endpoint) error
 		RemoveEndpoint(context.Context, string) error
+		RemoveDevice(context.Context, string) error
+		RevokeEndpoint(context.Context, string, string) error
 		ListDialplan(context.Context) ([]asteriskrealtime.DialplanRule, error)
 		ReplaceDialplan(context.Context, string, string, []asteriskrealtime.DialplanPriority) error
 		DeleteDialplan(context.Context, string, string) error
+		ReplaceGenerated(context.Context, string, string, []dialplan.Application) error
+		ReplaceLinks(context.Context, string, map[string][]dialplan.Application) error
+		ReplaceFlows(context.Context, string, map[string][]dialplan.Application) error
+		ProvisionCarrier(context.Context, asteriskrealtime.Carrier) error
+		SyncContexts(context.Context, []string) error
+		DeleteTenantDialplan(context.Context, int) error
+		HasLineAccount(context.Context, string, string, string) (bool, error)
 	}
+	dialplanReloader interface{ ReloadDialplan(context.Context) error }
+	// asteriskMu serialises configuration changes that reach Asterisk, so a
+	// context sync or tenant deletion never interleaves with a publish.
+	asteriskMu       sync.Mutex
+	sipSockets       sipSockets
 	sipWebSocketDial func(context.Context, string) (*websocket.Conn, error)
 	secretBox        *secrets.Box
 	loginMu          sync.Mutex
@@ -70,8 +86,8 @@ func New(cfg *config.Config, log *zap.Logger, bus sdk.Bus) *Server {
 	r := chi.NewRouter()
 	r.Use(cors.Handler(cors.Options{
 		AllowedOrigins: cfg.HTTP.AllowedOrigins,
-		AllowedMethods: []string{"GET", "POST", "PUT", "DELETE", "OPTIONS"},
-		AllowedHeaders: []string{"Accept", "Authorization", "Content-Type"},
+		AllowedMethods: []string{"GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"},
+		AllowedHeaders: []string{"Accept", "Authorization", "Content-Type", tenantHeader},
 	}))
 	s := &Server{cfg: cfg, log: log, bus: bus, r: r, jwt: v, jwtErr: jwtErr, secretBox: secretBox, loginAttempts: make(map[string][]time.Time), oidcStates: make(map[string]oidcAuthState)}
 	s.routes()
@@ -88,13 +104,23 @@ func (s *Server) SetExtensionRepository(repo *extensions.Repository) {
 	s.extensions = repo
 	s.assignedExtensions = repo
 	s.softphoneCredentials = repo
+	repo.OnRevoke(s.revokeCredentials)
 }
 func (s *Server) SetRealtimeProjector(projector interface {
 	ProvisionEndpoint(context.Context, asteriskrealtime.Endpoint) error
 	RemoveEndpoint(context.Context, string) error
+	RemoveDevice(context.Context, string) error
+	RevokeEndpoint(context.Context, string, string) error
 	ListDialplan(context.Context) ([]asteriskrealtime.DialplanRule, error)
 	ReplaceDialplan(context.Context, string, string, []asteriskrealtime.DialplanPriority) error
 	DeleteDialplan(context.Context, string, string) error
+	ReplaceGenerated(context.Context, string, string, []dialplan.Application) error
+	ReplaceLinks(context.Context, string, map[string][]dialplan.Application) error
+	ReplaceFlows(context.Context, string, map[string][]dialplan.Application) error
+	ProvisionCarrier(context.Context, asteriskrealtime.Carrier) error
+	SyncContexts(context.Context, []string) error
+	DeleteTenantDialplan(context.Context, int) error
+	HasLineAccount(context.Context, string, string, string) (bool, error)
 }) {
 	s.realtimeProjector = projector
 }
@@ -141,170 +167,72 @@ func (s *Server) routes() {
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]string{"provider": provider})
 	})
-	s.r.Get("/v1/auth/me", s.auth(func(w http.ResponseWriter, r *http.Request) {
-		claims, _ := r.Context().Value(claimsContextKey{}).(map[string]any)
-		if role, ok := claims["role"].(string); ok {
-			role = strings.TrimSpace(role)
-			claims["role"] = role
-			canonicalRole := strings.ToLower(role)
-			if canonicalRole == "owner" || canonicalRole == "admin" {
-				claims["permissions"] = extensions.AvailablePermissions
-			} else if s.extensions != nil {
-				permissions, err := s.extensions.PermissionsForRole(r.Context(), role)
-				if err == nil {
-					claims["permissions"] = permissions
-				}
-			}
-		}
-		_ = json.NewEncoder(w).Encode(claims)
-	}))
-	s.r.Get("/v1/permissions", s.auth(s.listPermissions))
-	s.r.Get("/v1/roles", s.auth(s.listRoles))
-	s.r.Get("/v1/roles/assignable", s.auth(s.listAssignableRoles))
-	s.r.Post("/v1/roles", s.auth(s.createRole))
-	s.r.Put("/v1/roles/{roleName}", s.auth(s.updateRole))
-	s.r.Delete("/v1/roles/{roleName}", s.auth(s.deleteRole))
+	s.r.Get("/v1/auth/me", s.auth(s.me))
+	s.platformRoutes()
+	s.inviteRoutes()
+	s.r.Get("/v1/permissions", s.tenantRoute(s.listPermissions))
+	s.r.Get("/v1/roles", s.tenantRoute(s.listRoles))
+	s.r.Get("/v1/roles/assignable", s.tenantRoute(s.listAssignableRoles))
+	s.r.Post("/v1/roles", s.tenantRoute(s.createRole))
+	s.r.Put("/v1/roles/{roleName}", s.tenantRoute(s.updateRole))
+	s.r.Delete("/v1/roles/{roleName}", s.tenantRoute(s.deleteRole))
 
-	s.r.Get("/v1/calls", s.auth(s.listMyCalls))
-	s.r.Get("/v1/me/calls", s.auth(s.listMyCalls))
-	s.r.Post("/v1/me/calls", s.auth(s.recordMyCall))
-	s.r.Get("/v1/me/contacts", s.auth(s.listMyContacts))
-	s.r.Post("/v1/me/contacts", s.auth(s.saveMyContact))
-	s.r.Delete("/v1/me/contacts/{contactID}", s.auth(s.deleteMyContact))
+	s.r.Get("/v1/calls", s.tenantRoute(s.listMyCalls))
+	s.r.Get("/v1/me/calls", s.tenantRoute(s.listMyCalls))
+	s.r.Post("/v1/me/calls", s.tenantRoute(s.recordMyCall))
+	s.r.Get("/v1/me/contacts", s.tenantRoute(s.listMyContacts))
+	s.r.Post("/v1/me/contacts", s.tenantRoute(s.saveMyContact))
+	s.r.Delete("/v1/me/contacts/{contactID}", s.tenantRoute(s.deleteMyContact))
 
-	s.r.Get("/v1/me/extensions", s.auth(func(w http.ResponseWriter, r *http.Request) {
-		if !s.requirePermission(w, r, "calls.register_extension") {
-			return
-		}
-		if s.extensions == nil {
-			http.Error(w, "extension service unavailable", http.StatusServiceUnavailable)
-			return
-		}
-		claims, _ := r.Context().Value(claimsContextKey{}).(map[string]any)
-		userID, _ := claims["sub"].(string)
-		if userID == "" {
-			http.Error(w, "token subject is required", http.StatusUnauthorized)
-			return
-		}
-		if !uuidPattern.MatchString(userID) {
-			http.Error(w, "token subject is not a valid user id", http.StatusUnauthorized)
-			return
-		}
-		items, err := s.extensions.ListProvisionedForUser(r.Context(), userID)
-		if err != nil {
-			s.log.Warn("list user extensions failed", zap.Error(err))
-			http.Error(w, "unable to load extensions", http.StatusInternalServerError)
-			return
-		}
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(items)
-	}))
-	s.r.Get("/v1/me/extensions/{extensionID}/softphone", s.auth(s.softphoneConfig))
-	s.r.Get("/v1/softphone/ws", s.auth(s.sipWebSocketProxy))
-	s.r.Get("/v1/extensions", s.auth(func(w http.ResponseWriter, r *http.Request) {
-		if s.extensions == nil {
-			http.Error(w, "extension service unavailable", http.StatusServiceUnavailable)
-			return
-		}
-		if !s.requireAdmin(w, r) {
-			return
-		}
-		items, err := s.extensions.ListEnabled(r.Context())
-		if err != nil {
-			s.log.Warn("list extensions failed", zap.Error(err))
-			http.Error(w, "unable to load extensions", http.StatusInternalServerError)
-			return
-		}
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(items)
-	}))
-	s.r.Post("/v1/extensions", s.auth(s.createExtension))
-	s.r.Post("/v1/extensions/{extensionID}/provision", s.auth(s.provisionExtension))
-	s.r.Delete("/v1/extensions/{extensionID}", s.auth(s.deleteExtension))
-	s.r.Get("/v1/dialplan", s.auth(s.listDialplan))
-	s.r.Post("/v1/dialplan/contexts", s.auth(s.createDialplanContext))
-	s.r.Delete("/v1/dialplan/contexts/{context}", s.auth(s.deleteDialplanContext))
-	s.r.Get("/v1/dialplan/{context}/{extension}", s.auth(s.getDialplanRoute))
-	s.r.Put("/v1/dialplan/{context}/{extension}", s.auth(s.saveDialplanRoute))
-	s.r.Delete("/v1/dialplan/{context}/{extension}", s.auth(s.deleteDialplanRoute))
-	s.r.Get("/v1/sip-trunks", s.auth(s.listSIPTrunks))
-	s.r.Post("/v1/sip-trunks", s.auth(s.createSIPTrunk))
-	s.r.Put("/v1/sip-trunks/{trunkID}", s.auth(s.updateSIPTrunk))
-	s.r.Delete("/v1/sip-trunks/{trunkID}", s.auth(s.deleteSIPTrunk))
-	s.r.Get("/v1/users", s.auth(func(w http.ResponseWriter, r *http.Request) {
-		if s.extensions == nil {
-			http.Error(w, "user service unavailable", http.StatusServiceUnavailable)
-			return
-		}
-		if !s.requireAdmin(w, r) {
-			return
-		}
-		items, err := s.extensions.ListUsers(r.Context())
-		if err != nil {
-			s.log.Warn("list users failed", zap.Error(err))
-			http.Error(w, "unable to load users", http.StatusInternalServerError)
-			return
-		}
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(items)
-	}))
-	s.r.Get("/v1/users/{userID}", s.auth(func(w http.ResponseWriter, r *http.Request) {
-		if s.extensions == nil {
-			http.Error(w, "user service unavailable", http.StatusServiceUnavailable)
-			return
-		}
-		if !s.requireAdmin(w, r) {
-			return
-		}
-		userID := chi.URLParam(r, "userID")
-		if !uuidPattern.MatchString(userID) {
-			http.Error(w, "invalid user id", http.StatusBadRequest)
-			return
-		}
-		user, err := s.extensions.GetUser(r.Context(), userID)
-		if err == sql.ErrNoRows {
-			http.NotFound(w, r)
-			return
-		}
-		if err != nil {
-			s.log.Warn("load user failed", zap.Error(err))
-			http.Error(w, "unable to load user", http.StatusInternalServerError)
-			return
-		}
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(user)
-	}))
-	s.r.Get("/v1/users/{userID}/extensions", s.auth(func(w http.ResponseWriter, r *http.Request) {
-		if s.extensions == nil {
-			http.Error(w, "extension service unavailable", http.StatusServiceUnavailable)
-			return
-		}
-		if !s.requireAdmin(w, r) {
-			return
-		}
-		userID := chi.URLParam(r, "userID")
-		if !uuidPattern.MatchString(userID) {
-			http.Error(w, "invalid user id", http.StatusBadRequest)
-			return
-		}
-		items, err := s.extensions.ListForUser(r.Context(), userID)
-		if err != nil {
-			s.log.Warn("list user extensions failed", zap.Error(err))
-			http.Error(w, "unable to load extensions", http.StatusInternalServerError)
-			return
-		}
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(items)
-	}))
-	s.r.Put("/v1/users/{userID}/extensions/{extensionID}", s.auth(s.assignExtension))
-	s.r.Delete("/v1/users/{userID}/extensions/{extensionID}", s.auth(s.unassignExtension))
-	s.r.Put("/v1/users/{userID}/role", s.auth(s.setUserRole))
-	s.r.Delete("/v1/users/{userID}", s.auth(s.deleteUser))
-	s.r.Get("/v1/users/{userID}/calls", s.auth(s.listUserCalls))
-	s.r.Get("/v1/users/{userID}/contacts", s.auth(s.listUserContacts))
-	s.r.Post("/v1/users/{userID}/contacts", s.auth(s.saveUserContact))
-	s.r.Put("/v1/users/{userID}/contacts/{contactID}", s.auth(s.updateUserContact))
-	s.r.Delete("/v1/users/{userID}/contacts/{contactID}", s.auth(s.deleteUserContact))
+	s.r.Get("/v1/me/extensions", s.tenantRoute(s.listMyExtensions))
+	s.r.Get("/v1/me/extensions/{extensionID}/softphone", s.tenantRoute(s.softphoneConfig))
+	// Tracked before anything is authorised, so that a revocation committing
+	// meanwhile still finds the socket.
+	s.r.Get("/v1/softphone/ws", s.auth(s.trackSIPSocket(s.requireTenant(s.sipWebSocketProxy))))
+	s.r.Get("/v1/extensions", s.tenantRoute(s.listExtensions))
+	s.r.Post("/v1/extensions", s.tenantRoute(s.createExtension))
+	s.r.Put("/v1/extensions/{extensionID}", s.tenantRoute(s.renameExtension))
+	s.r.Patch("/v1/extensions/{extensionID}", s.tenantRoute(s.updateExtension))
+	s.r.Post("/v1/extensions/{extensionID}/sip-account", s.tenantRoute(s.newSIPAccount))
+	s.r.Post("/v1/extensions/{extensionID}/provision", s.tenantRoute(s.provisionExtension))
+	s.r.Delete("/v1/extensions/{extensionID}", s.tenantRoute(s.deleteExtension))
+	s.r.Get("/v1/dialplan", s.tenantRoute(s.listDialplan))
+	s.r.Post("/v1/dialplan/contexts", s.tenantRoute(s.createDialplanContext))
+	s.r.Delete("/v1/dialplan/contexts/{context}", s.tenantRoute(s.deleteDialplanContext))
+	s.r.Get("/v1/dialplan/{context}/{extension}", s.tenantRoute(s.getDialplanRoute))
+	s.r.Put("/v1/dialplan/{context}/{extension}", s.tenantRoute(s.saveDialplanRoute))
+	s.r.Delete("/v1/dialplan/{context}/{extension}", s.tenantRoute(s.deleteDialplanRoute))
+	s.r.Get("/v1/call-flows", s.tenantRoute(s.listFlows))
+	s.r.Post("/v1/call-flows", s.tenantRoute(s.saveFlow))
+	s.r.Put("/v1/call-flows/{flowID}", s.tenantRoute(s.saveFlow))
+	s.r.Delete("/v1/call-flows/{flowID}", s.tenantRoute(s.deleteFlow))
+	s.r.Get("/v1/gateways", s.tenantRoute(s.listGateways))
+	s.r.Post("/v1/gateways", s.tenantRoute(s.createGateway))
+	s.r.Put("/v1/gateways/{gatewayID}", s.tenantRoute(s.updateGateway))
+	s.r.Delete("/v1/gateways/{gatewayID}", s.tenantRoute(s.deleteGateway))
+	s.r.Get("/v1/sip-trunks", s.tenantRoute(s.listSIPTrunks))
+	s.r.Post("/v1/sip-trunks", s.tenantRoute(s.createSIPTrunk))
+	s.r.Put("/v1/sip-trunks/{trunkID}", s.tenantRoute(s.updateSIPTrunk))
+	s.r.Delete("/v1/sip-trunks/{trunkID}", s.tenantRoute(s.deleteSIPTrunk))
+	s.r.Post("/v1/sip-trunks/{trunkID}/sip-account", s.tenantRoute(s.newLineAccount))
+	s.r.Post("/v1/sip-trunks/{trunkID}/provision", s.tenantRoute(s.provisionLine))
+	s.r.Get("/v1/tenant-links", s.tenantRoute(s.listTenantLinks))
+	s.r.Post("/v1/tenant-links", s.tenantRoute(s.createTenantLink))
+	s.r.Post("/v1/tenant-links/{id}/accept", s.tenantRoute(s.acceptTenantLink))
+	s.r.Delete("/v1/tenant-links/{id}", s.tenantRoute(s.deleteTenantLink))
+	s.r.Put("/v1/tenant-links/{id}/extensions", s.tenantRoute(s.setTenantLinkExtensions))
+	s.r.Get("/v1/users", s.tenantRoute(s.listUsers))
+	s.r.Get("/v1/users/{userID}", s.tenantRoute(s.getUser))
+	s.r.Get("/v1/users/{userID}/extensions", s.tenantRoute(s.listUserExtensions))
+	s.r.Put("/v1/users/{userID}/extensions/{extensionID}", s.tenantRoute(s.assignExtension))
+	s.r.Delete("/v1/users/{userID}/extensions/{extensionID}", s.tenantRoute(s.unassignExtension))
+	s.r.Put("/v1/users/{userID}/role", s.tenantRoute(s.setUserRole))
+	s.r.Delete("/v1/users/{userID}", s.tenantRoute(s.deleteUser))
+	s.r.Get("/v1/users/{userID}/calls", s.tenantRoute(s.listUserCalls))
+	s.r.Get("/v1/users/{userID}/contacts", s.tenantRoute(s.listUserContacts))
+	s.r.Post("/v1/users/{userID}/contacts", s.tenantRoute(s.saveUserContact))
+	s.r.Put("/v1/users/{userID}/contacts/{contactID}", s.tenantRoute(s.updateUserContact))
+	s.r.Delete("/v1/users/{userID}/contacts/{contactID}", s.tenantRoute(s.deleteUserContact))
 
 	up := websocket.Upgrader{CheckOrigin: func(r *http.Request) bool {
 		origin := r.Header.Get("Origin")
@@ -370,11 +298,32 @@ func (s *Server) writeServiceStatus(w http.ResponseWriter, _ *http.Request) {
 
 func (s *Server) writePublicStatus(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]any{"state": "up", "service": "EchoPBX", "time": time.Now().UTC()})
+	_ = json.NewEncoder(w).Encode(map[string]any{"state": s.publicState(), "service": "EchoPBX", "time": time.Now().UTC()})
+}
+
+// publicState sums up the components in one word, so that everyone can be told
+// something is wrong without being told what EchoPBX is made of.
+func (s *Server) publicState() string {
+	if s.serviceStatus == nil {
+		return "up"
+	}
+	var components map[string]struct {
+		State string `json:"state"`
+	}
+	encoded, err := json.Marshal(s.serviceStatus())
+	if err != nil || json.Unmarshal(encoded, &components) != nil {
+		return "up"
+	}
+	for _, component := range components {
+		if component.State == "disconnected" || component.State == "unavailable" {
+			return "degraded"
+		}
+	}
+	return "up"
 }
 
 func (s *Server) writeSystemState(w http.ResponseWriter, r *http.Request) {
-	if !s.requirePermission(w, r, "system.state.view") {
+	if !s.requirePlatformAdmin(w, r) {
 		return
 	}
 	s.writeServiceStatus(w, r)
@@ -396,7 +345,7 @@ func (s *Server) listRoles(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "role service unavailable", http.StatusServiceUnavailable)
 		return
 	}
-	roles, err := s.extensions.ListRoles(r.Context())
+	roles, err := s.extensions.ListRoles(r.Context(), requestTenant(r).Tenant.ID)
 	if err != nil {
 		s.log.Warn("list roles failed", zap.Error(err))
 		http.Error(w, "unable to load roles", http.StatusInternalServerError)
@@ -414,7 +363,7 @@ func (s *Server) listAssignableRoles(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "role service unavailable", http.StatusServiceUnavailable)
 		return
 	}
-	roles, err := s.extensions.ListRoles(r.Context())
+	roles, err := s.extensions.ListRoles(r.Context(), requestTenant(r).Tenant.ID)
 	if err != nil {
 		s.log.Warn("list assignable roles failed", zap.Error(err))
 		http.Error(w, "unable to load roles", http.StatusInternalServerError)
@@ -457,28 +406,17 @@ func (s *Server) setUserRole(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid role name", http.StatusBadRequest)
 		return
 	}
-	exists, err := s.extensions.RoleExists(r.Context(), input.Role)
-	if err != nil {
-		http.Error(w, "unable to verify role", http.StatusInternalServerError)
-		return
-	}
-	if !exists {
-		http.Error(w, "role does not exist", http.StatusBadRequest)
-		return
-	}
-	updated, err := s.extensions.SetUserRole(r.Context(), userID, input.Role)
-	if err != nil {
-		s.log.Warn("assign user role failed", zap.Error(err))
-		http.Error(w, "unable to assign role", http.StatusInternalServerError)
-		return
-	}
-	if !updated {
-		http.Error(w, "user not found or the last owner/admin cannot be demoted", http.StatusConflict)
+	tc := requestTenant(r)
+	if err := s.withRevocation(r.Context(), func(ctx context.Context) error {
+		return s.extensions.SetUserRole(ctx, tc.Tenant.ID, userID, input.Role, tc.Role)
+	}); err != nil {
+		s.writeMemberError(w, r, err)
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
 }
 
+// deleteUser removes the membership; the account stays.
 func (s *Server) deleteUser(w http.ResponseWriter, r *http.Request) {
 	if !s.requireConfigOrigin(w, r, false) || !s.requirePermission(w, r, "users.manage") {
 		return
@@ -493,32 +431,40 @@ func (s *Server) deleteUser(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if actorID == userID {
-		http.Error(w, "you cannot delete your own account", http.StatusConflict)
+		http.Error(w, "you cannot remove yourself", http.StatusConflict)
 		return
 	}
 	if s.extensions == nil {
 		http.Error(w, "user service unavailable", http.StatusServiceUnavailable)
 		return
 	}
-	if _, err := s.extensions.GetUser(r.Context(), userID); errors.Is(err, sql.ErrNoRows) {
-		http.NotFound(w, r)
-		return
-	} else if err != nil {
-		s.log.Warn("load user before delete failed", zap.Error(err))
-		http.Error(w, "unable to delete user", http.StatusInternalServerError)
-		return
-	}
-	deleted, err := s.extensions.DeleteUser(r.Context(), userID)
-	if err != nil {
-		s.log.Warn("delete user failed", zap.Error(err))
-		http.Error(w, "unable to delete user", http.StatusInternalServerError)
+	tc := requestTenant(r)
+	if err := s.withRevocation(r.Context(), func(ctx context.Context) error {
+		return s.extensions.RemoveMember(ctx, tc.Tenant.ID, userID, tc.Role)
+	}); err != nil {
+		s.writeMemberError(w, r, err)
 		return
 	}
-	if !deleted {
-		http.Error(w, "the last owner or admin cannot be deleted", http.StatusConflict)
-		return
-	}
+	s.sipSockets.closeUser(userID)
 	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) writeMemberError(w http.ResponseWriter, r *http.Request, err error) {
+	switch {
+	case errors.Is(err, extensions.ErrRevocation):
+		s.writeRevocationError(w, err)
+	case errors.Is(err, sql.ErrNoRows):
+		http.NotFound(w, r)
+	case errors.Is(err, extensions.ErrRoleUnknown):
+		http.Error(w, err.Error(), http.StatusBadRequest)
+	case errors.Is(err, extensions.ErrOwnerOnly), errors.Is(err, extensions.ErrAdminOnly), errors.Is(err, extensions.ErrPermissionNotHeld):
+		http.Error(w, err.Error(), http.StatusForbidden)
+	case errors.Is(err, extensions.ErrLastOwner):
+		http.Error(w, err.Error(), http.StatusConflict)
+	default:
+		s.log.Warn("change tenant member failed", zap.Error(err))
+		http.Error(w, "unable to change the member", http.StatusInternalServerError)
+	}
 }
 
 type roleRequest struct {
@@ -567,11 +513,22 @@ func (s *Server) saveRole(w http.ResponseWriter, r *http.Request, name string, c
 			return
 		}
 	}
+	tc := requestTenant(r)
+	if err := s.extensions.CheckPermissionGrant(r.Context(), tc.Tenant.ID, tc.Role, body.Permissions); err != nil {
+		s.writeMemberError(w, r, err)
+		return
+	}
 	var err error
 	if create {
-		err = s.extensions.CreateRole(r.Context(), name, body.Description, body.Permissions)
+		err = s.extensions.CreateRole(r.Context(), requestTenant(r).Tenant.ID, name, body.Description, body.Permissions)
 	} else {
-		err = s.extensions.UpdateRole(r.Context(), name, body.Description, body.Permissions)
+		err = s.withRevocation(r.Context(), func(ctx context.Context) error {
+			return s.extensions.UpdateRole(ctx, tc.Tenant.ID, name, body.Description, body.Permissions)
+		})
+	}
+	if errors.Is(err, extensions.ErrRevocation) {
+		s.writeRevocationError(w, err)
+		return
 	}
 	if errors.Is(err, extensions.ErrRoleExists) {
 		http.Error(w, "a role with this name already exists", http.StatusConflict)
@@ -608,7 +565,7 @@ func (s *Server) deleteRole(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "role service unavailable", http.StatusServiceUnavailable)
 		return
 	}
-	err := s.extensions.DeleteRole(r.Context(), chi.URLParam(r, "roleName"))
+	err := s.extensions.DeleteRole(r.Context(), requestTenant(r).Tenant.ID, chi.URLParam(r, "roleName"))
 	if errors.Is(err, sql.ErrNoRows) {
 		http.NotFound(w, r)
 		return
@@ -630,23 +587,7 @@ func (s *Server) deleteRole(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) auth(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		tok := r.Header.Get("Authorization")
-		var claims map[string]any
-		if strings.HasPrefix(tok, "Bearer ") && s.jwt != nil && s.jwtErr == nil {
-			parsed, err := s.jwt.Verify(strings.TrimPrefix(tok, "Bearer "))
-			if err == nil {
-				claims = map[string]any(parsed)
-			}
-		}
-		if claims == nil {
-			cookie, err := r.Cookie("echopbx_session")
-			if err == nil && s.extensions != nil {
-				user, lookupErr := s.extensions.UserForSession(r.Context(), cookie.Value)
-				if lookupErr == nil {
-					claims = map[string]any{"sub": user.ID, "email": user.Email, "name": user.Name, "role": user.Role}
-				}
-			}
-		}
+		claims := s.sessionClaims(r)
 		if claims == nil {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
@@ -656,6 +597,28 @@ func (s *Server) auth(next http.HandlerFunc) http.HandlerFunc {
 }
 
 type claimsContextKey struct{}
+
+// sessionClaims returns who is signed in, or nil.
+func (s *Server) sessionClaims(r *http.Request) map[string]any {
+	tok := r.Header.Get("Authorization")
+	var claims map[string]any
+	if strings.HasPrefix(tok, "Bearer ") && s.jwt != nil && s.jwtErr == nil {
+		parsed, err := s.jwt.Verify(strings.TrimPrefix(tok, "Bearer "))
+		if err == nil {
+			claims = map[string]any(parsed)
+		}
+	}
+	if claims == nil {
+		cookie, err := r.Cookie("echopbx_session")
+		if err == nil && s.extensions != nil {
+			user, lookupErr := s.extensions.UserForSession(r.Context(), cookie.Value)
+			if lookupErr == nil {
+				claims = map[string]any{"sub": user.ID, "email": user.Email, "name": user.Name}
+			}
+		}
+	}
+	return claims
+}
 
 func (s *Server) oidcClient() oidc.Client {
 	return oidc.Client{Issuer: s.cfg.Auth.OIDCIssuer, ClientID: s.cfg.Auth.OIDCClientID, ClientSecret: s.cfg.Auth.OIDCSecret, RedirectURL: s.cfg.Auth.OIDCRedirect}
@@ -779,7 +742,7 @@ func (s *Server) oidcCallback(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) login(w http.ResponseWriter, r *http.Request) {
-	if s.cfg.Auth.OIDCIssuer != "" || !s.cfg.HTTP.DevMode {
+	if !s.localSignIn() {
 		http.Error(w, "use Keycloak sign-in", http.StatusNotFound)
 		return
 	}
@@ -825,10 +788,17 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "authentication unavailable", http.StatusServiceUnavailable)
 		return
 	}
-	http.SetCookie(w, &http.Cookie{Name: "echopbx_session", Value: token, Path: "/", HttpOnly: true, Secure: s.secureCookiesEnabled(), SameSite: http.SameSiteLaxMode, MaxAge: 8 * 60 * 60})
+	s.setSessionCookie(w, token)
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(user)
 }
+
+func (s *Server) setSessionCookie(w http.ResponseWriter, token string) {
+	http.SetCookie(w, &http.Cookie{Name: "echopbx_session", Value: token, Path: "/", HttpOnly: true, Secure: s.secureCookiesEnabled(), SameSite: http.SameSiteLaxMode, MaxAge: 8 * 60 * 60})
+}
+
+// localSignIn reports whether accounts may use a password here.
+func (s *Server) localSignIn() bool { return s.cfg.Auth.OIDCIssuer == "" && s.cfg.HTTP.DevMode }
 
 func (s *Server) clientAddress(r *http.Request) string {
 	if s.isTrustedProxy(r.RemoteAddr) {
@@ -1066,18 +1036,18 @@ func (s *Server) sipWebSocketProxy(w http.ResponseWriter, r *http.Request) {
 	}
 	claims, _ := r.Context().Value(claimsContextKey{}).(map[string]any)
 	userID, _ := claims["sub"].(string)
-	role, _ := claims["role"].(string)
-	if !uuidPattern.MatchString(userID) {
+	tc := requestTenant(r)
+	if tc == nil || !uuidPattern.MatchString(userID) {
 		http.Error(w, "valid user session required", http.StatusUnauthorized)
 		return
 	}
-	assigned, err := s.assignedExtensions.ListProvisionedForUser(r.Context(), userID)
+	assigned, err := s.assignedExtensions.ListProvisionedForUser(r.Context(), tc.Tenant.ID, userID)
 	if err != nil {
 		s.log.Warn("load assigned phone extensions for SIP proxy failed", zap.Error(err))
 		http.Error(w, "unable to verify phone extension access", http.StatusInternalServerError)
 		return
 	}
-	if len(assigned) == 0 {
+	if !slices.ContainsFunc(assigned, func(e extensions.Extension) bool { return e.SoftphoneEnabled }) {
 		http.Error(w, "an active assigned extension is required for SIP signaling", http.StatusForbidden)
 		return
 	}
@@ -1111,7 +1081,11 @@ func (s *Server) sipWebSocketProxy(w http.ResponseWriter, r *http.Request) {
 		_ = upstreamConn.Close()
 		return
 	}
-	proxyWebSocketPair(clientConn, upstreamConn, s.permissionGranted(r.Context(), role, "calls.make_call"))
+	socket, _ := r.Context().Value(sipSocketKey{}).(*sipSocket)
+	if !socket.attach(clientConn, upstreamConn) {
+		return
+	}
+	proxyWebSocketPair(clientConn, upstreamConn, s.permissionGranted(r.Context(), tc, "calls.make_call"))
 }
 
 func (s *Server) dialSIPWebSocket(ctx context.Context, endpoint string) (*websocket.Conn, error) {
@@ -1167,7 +1141,7 @@ func proxyWebSocketPair(client, upstream *websocket.Conn, canPlaceCalls bool) {
 				done <- err
 				return
 			}
-			if src == client && !canPlaceCalls && isSIPInvite(payload) {
+			if src == client && !canPlaceCalls && startsCall(payload) {
 				if err := writeMessage(client, websocket.TextMessage, sipForbiddenResponse(payload)); err != nil {
 					done <- err
 					return
@@ -1192,6 +1166,13 @@ func proxyWebSocketPair(client, upstream *websocket.Conn, canPlaceCalls bool) {
 
 func isSIPInvite(payload []byte) bool {
 	return strings.HasPrefix(strings.ToUpper(strings.TrimSpace(string(payload))), "INVITE ")
+}
+
+// startsCall reports whether a request can ring a number: INVITE places a call,
+// REFER sends the other party of one somewhere else.
+func startsCall(payload []byte) bool {
+	method, _, _ := strings.Cut(strings.TrimSpace(string(payload)), " ")
+	return isSIPInvite(payload) || strings.EqualFold(method, "REFER")
 }
 
 func sipForbiddenResponse(request []byte) []byte {
@@ -1286,7 +1267,8 @@ func (s *Server) softphoneConfig(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid user or extension id", http.StatusBadRequest)
 		return
 	}
-	extension, err := s.assignedExtensions.AssignedForUser(r.Context(), userID, extensionID)
+	tc := requestTenant(r)
+	extension, err := s.assignedExtensions.AssignedForUser(r.Context(), tc.Tenant.ID, userID, extensionID)
 	if err == sql.ErrNoRows {
 		http.NotFound(w, r)
 		return
@@ -1298,11 +1280,12 @@ func (s *Server) softphoneConfig(w http.ResponseWriter, r *http.Request) {
 	}
 	var credential config.SIPCredential
 	configured := false
-	if s.cfg.HTTP.DevMode {
+	// Static development credentials are keyed by number, so only tenant 1's.
+	if s.cfg.HTTP.DevMode && tc.Tenant.Number == 1 {
 		credential, configured = s.cfg.Softphone.Credentials[extension.Number]
 	}
 	if s.softphoneCredentials != nil && s.secretBox != nil {
-		persistedExtension, persisted, credentialErr := s.softphoneCredentials.AssignedSoftphoneCredential(r.Context(), userID, extensionID)
+		persistedExtension, persisted, credentialErr := s.softphoneCredentials.AssignedSoftphoneCredential(r.Context(), tc.Tenant.ID, userID, extensionID)
 		if credentialErr == nil {
 			password, decryptErr := s.secretBox.Open(persisted.Ciphertext)
 			if decryptErr != nil {
@@ -1332,6 +1315,15 @@ func (s *Server) softphoneConfig(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "softphone media relay credentials are unavailable", http.StatusServiceUnavailable)
 		return
 	}
+	// Checked again now that the password has been read.
+	if allowed, err := s.stillGranted(r.Context(), userID, tc.Tenant.ID, "calls.register_extension"); err != nil {
+		s.log.Warn("verify softphone access failed", zap.Error(err))
+		http.Error(w, "unable to verify access", http.StatusInternalServerError)
+		return
+	} else if !allowed {
+		http.Error(w, "permission denied", http.StatusForbidden)
+		return
+	}
 	w.Header().Set("Cache-Control", "no-store, private")
 	w.Header().Set("Pragma", "no-cache")
 	w.Header().Set("Content-Type", "application/json")
@@ -1357,17 +1349,15 @@ func (s *Server) requireAdmin(w http.ResponseWriter, r *http.Request) bool {
 		permission = "users.manage"
 	case strings.HasPrefix(path, "/v1/extensions"):
 		permission = "extensions.manage"
-	case strings.HasPrefix(path, "/v1/dialplan"):
+	case strings.HasPrefix(path, "/v1/dialplan"), strings.HasPrefix(path, "/v1/call-flows"):
 		permission = "dialplans.manage"
-	case strings.HasPrefix(path, "/v1/sip-trunks"):
+	case strings.HasPrefix(path, "/v1/sip-trunks"), strings.HasPrefix(path, "/v1/gateways"):
 		permission = "trunks.manage"
 	}
 	if permission != "" {
 		return s.requirePermission(w, r, permission)
 	}
-	claims, _ := r.Context().Value(claimsContextKey{}).(map[string]any)
-	role, _ := claims["role"].(string)
-	if strings.ToLower(strings.TrimSpace(role)) != "owner" && strings.ToLower(strings.TrimSpace(role)) != "admin" {
+	if !requestTenant(r).isAdmin() {
 		http.Error(w, "administrator role required", http.StatusForbidden)
 		return false
 	}
@@ -1375,20 +1365,13 @@ func (s *Server) requireAdmin(w http.ResponseWriter, r *http.Request) bool {
 }
 
 func (s *Server) requirePermission(w http.ResponseWriter, r *http.Request, permission string) bool {
-	claims, _ := r.Context().Value(claimsContextKey{}).(map[string]any)
-	role, _ := claims["role"].(string)
-	if s.permissionGranted(r.Context(), role, permission) {
-		return true
-	}
-	http.Error(w, "permission denied", http.StatusForbidden)
-	return false
+	return s.requireAnyPermission(w, r, permission)
 }
 
 func (s *Server) requireAnyPermission(w http.ResponseWriter, r *http.Request, permissions ...string) bool {
-	claims, _ := r.Context().Value(claimsContextKey{}).(map[string]any)
-	role, _ := claims["role"].(string)
+	tc := requestTenant(r)
 	for _, permission := range permissions {
-		if s.permissionGranted(r.Context(), role, permission) {
+		if s.permissionGranted(r.Context(), tc, permission) {
 			return true
 		}
 	}
@@ -1396,10 +1379,13 @@ func (s *Server) requireAnyPermission(w http.ResponseWriter, r *http.Request, pe
 	return false
 }
 
-func (s *Server) permissionGranted(ctx context.Context, role, permission string) bool {
-	role = strings.TrimSpace(role)
-	canonicalRole := strings.ToLower(role)
-	if canonicalRole == "owner" || canonicalRole == "admin" {
+// permissionGranted answers for the role in the request's tenant. Without a
+// resolved tenant nothing is granted.
+func (s *Server) permissionGranted(ctx context.Context, tc *tenantContext, permission string) bool {
+	if tc == nil {
+		return false
+	}
+	if tc.isAdmin() {
 		return true
 	}
 	// Repository-less tests/dev instances cannot resolve custom grants; actual
@@ -1407,7 +1393,7 @@ func (s *Server) permissionGranted(ctx context.Context, role, permission string)
 	if s.extensions == nil {
 		return true
 	}
-	allowed, err := s.extensions.HasPermission(ctx, role, permission)
+	allowed, err := s.extensions.HasPermission(ctx, tc.Tenant.ID, tc.Role, permission)
 	return err == nil && allowed
 }
 
@@ -1439,14 +1425,18 @@ func (s *Server) assignExtension(w http.ResponseWriter, r *http.Request) {
 	}
 	claims, _ := r.Context().Value(claimsContextKey{}).(map[string]any)
 	actor, _ := claims["sub"].(string)
-	created, err := s.extensions.Assign(r.Context(), userID, extensionID, actor)
+	created, err := s.extensions.Assign(r.Context(), requestTenant(r).Tenant.ID, userID, extensionID, actor)
+	if errors.Is(err, sql.ErrNoRows) {
+		http.NotFound(w, r)
+		return
+	}
 	if err != nil {
 		s.log.Warn("assign extension failed", zap.Error(err))
 		http.Error(w, "unable to assign extension", http.StatusInternalServerError)
 		return
 	}
 	if !created {
-		http.Error(w, "assignment already exists or user/extension is unavailable", http.StatusConflict)
+		http.Error(w, "assignment already exists", http.StatusConflict)
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
@@ -1464,7 +1454,15 @@ func (s *Server) unassignExtension(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	deleted, err := s.extensions.Unassign(r.Context(), userID, extensionID)
+	var deleted bool
+	err := s.withRevocation(r.Context(), func(ctx context.Context) (err error) {
+		deleted, err = s.extensions.Unassign(ctx, requestTenant(r).Tenant.ID, userID, extensionID)
+		return err
+	})
+	if errors.Is(err, extensions.ErrRevocation) {
+		s.writeRevocationError(w, err)
+		return
+	}
 	if err != nil {
 		s.log.Warn("unassign extension failed", zap.Error(err))
 		http.Error(w, "unable to unassign extension", http.StatusInternalServerError)
@@ -1474,6 +1472,7 @@ func (s *Server) unassignExtension(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
+	s.sipSockets.closeUser(userID)
 	w.WriteHeader(http.StatusNoContent)
 }
 

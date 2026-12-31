@@ -284,3 +284,63 @@ func TestProductionSoftphoneUsesShortLivedTURNRESTCredentials(t *testing.T) {
 		t.Fatal("production must not use static TURN credentials")
 	}
 }
+
+func TestTenantContextsFlagIsOffByDefaultAndParsesEnvironment(t *testing.T) {
+	t.Setenv("ECHOPBX_ENV_FILE", "")
+	t.Setenv("ASTERISK_TENANT_CONTEXTS", "")
+	c, err := Load("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.AsteriskRealtime.TenantContexts {
+		t.Fatal("tenant contexts must be off by default")
+	}
+	for value, want := range map[string]bool{"true": true, "TRUE": true, "1": true, "false": false, "0": false, "yes": false} {
+		t.Setenv("ASTERISK_TENANT_CONTEXTS", value)
+		c, err := Load("")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if c.AsteriskRealtime.TenantContexts != want {
+			t.Fatalf("ASTERISK_TENANT_CONTEXTS=%q: got %v, want %v", value, c.AsteriskRealtime.TenantContexts, want)
+		}
+	}
+}
+
+func TestTenantContextsFlagLoadsFromYAML(t *testing.T) {
+	t.Setenv("ECHOPBX_ENV_FILE", "")
+	t.Setenv("ASTERISK_TENANT_CONTEXTS", "")
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(path, []byte("asterisk_realtime:\n  tenant_contexts: true\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !c.AsteriskRealtime.TenantContexts {
+		t.Fatal("tenant_contexts from YAML was not loaded")
+	}
+}
+
+func TestSIPAccountSettings(t *testing.T) {
+	t.Setenv("ECHOPBX_ENV_FILE", "")
+	t.Setenv("ASTERISK_SIP_TRANSPORT", "")
+	t.Setenv("ASTERISK_SIP_ADDRESS", "")
+	c, err := Load("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.AsteriskRealtime.SIPTransport != "transport-udp" || c.AsteriskRealtime.SIPAddress != "" {
+		t.Fatalf("defaults %q %q", c.AsteriskRealtime.SIPTransport, c.AsteriskRealtime.SIPAddress)
+	}
+	t.Setenv("ASTERISK_SIP_TRANSPORT", "transport-tls")
+	t.Setenv("ASTERISK_SIP_ADDRESS", "pbx.example.test:5061")
+	if c, err = Load(""); err != nil || c.AsteriskRealtime.SIPTransport != "transport-tls" || c.AsteriskRealtime.SIPAddress != "pbx.example.test:5061" {
+		t.Fatalf("environment not loaded: %v", err)
+	}
+	t.Setenv("ASTERISK_SIP_TRANSPORT", "bad name")
+	if _, err = Load(""); err == nil {
+		t.Fatal("an invalid transport name was accepted")
+	}
+}

@@ -214,11 +214,11 @@ type assignedExtensionStub struct {
 	err         error
 }
 
-func (s assignedExtensionStub) AssignedForUser(context.Context, string, string) (extensions.Extension, error) {
+func (s assignedExtensionStub) AssignedForUser(context.Context, string, string, string) (extensions.Extension, error) {
 	return s.extension, s.err
 }
 
-func (s assignedExtensionStub) ListProvisionedForUser(context.Context, string) ([]extensions.Extension, error) {
+func (s assignedExtensionStub) ListProvisionedForUser(context.Context, string, string) ([]extensions.Extension, error) {
 	return s.provisioned, s.err
 }
 
@@ -228,7 +228,7 @@ type softphoneCredentialStub struct {
 	err        error
 }
 
-func (s softphoneCredentialStub) AssignedSoftphoneCredential(context.Context, string, string) (extensions.Extension, extensions.SoftphoneCredential, error) {
+func (s softphoneCredentialStub) AssignedSoftphoneCredential(context.Context, string, string, string) (extensions.Extension, extensions.SoftphoneCredential, error) {
 	return s.extension, s.credential, s.err
 }
 
@@ -247,7 +247,7 @@ func TestExtensionAdminAuthorizationAndUUIDValidation(t *testing.T) {
 			s := New(cfg, zap.NewNop(), events.NewBus())
 			r := chi.NewRouter()
 			r.Get("/users/{userID}/extensions/{extensionID}", func(w http.ResponseWriter, req *http.Request) {
-				req = req.WithContext(context.WithValue(req.Context(), claimsContextKey{}, map[string]any{"sub": "cccccccc-cccc-4ccc-8ccc-cccccccccccc", "role": tc.role}))
+				req = req.WithContext(actingAs(req.Context(), "cccccccc-cccc-4ccc-8ccc-cccccccccccc", tc.role))
 				_, _, ok := s.requireExtensionAdmin(w, req)
 				if ok {
 					w.WriteHeader(204)
@@ -266,7 +266,6 @@ func TestExtensionAssignmentMutationsRequireAllowedOrigin(t *testing.T) {
 	cfg := &config.Config{}
 	cfg.HTTP.AllowedOrigins = []string{"https://console.example.test"}
 	s := New(cfg, zap.NewNop(), events.NewBus())
-	claims := map[string]any{"sub": "cccccccc-cccc-4ccc-8ccc-cccccccccccc", "role": "owner"}
 	route := chi.NewRouteContext()
 	route.URLParams.Add("userID", "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")
 	route.URLParams.Add("extensionID", "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb")
@@ -281,7 +280,7 @@ func TestExtensionAssignmentMutationsRequireAllowedOrigin(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			req := httptest.NewRequest(http.MethodPut, "/", nil)
 			req.Header.Set("Origin", "https://attacker.example")
-			req = req.WithContext(context.WithValue(req.Context(), claimsContextKey{}, claims))
+			req = req.WithContext(actingAs(req.Context(), "cccccccc-cccc-4ccc-8ccc-cccccccccccc", "owner"))
 			req = req.WithContext(context.WithValue(req.Context(), chi.RouteCtxKey, route))
 			resp := httptest.NewRecorder()
 			tc.handler.ServeHTTP(resp, req)
@@ -330,7 +329,7 @@ func TestSoftphoneConfigRequiresSecureOriginAndAssignment(t *testing.T) {
 		route := chi.NewRouteContext()
 		route.URLParams.Add("extensionID", extensionID)
 		ctx := context.WithValue(req.Context(), chi.RouteCtxKey, route)
-		ctx = context.WithValue(ctx, claimsContextKey{}, map[string]any{"sub": userID})
+		ctx = actingAs(ctx, userID, "owner")
 		return req.WithContext(ctx)
 	}
 
@@ -414,7 +413,7 @@ func TestSoftphoneConfigFailsClosedWhenEncryptedCredentialLookupFails(t *testing
 	route := chi.NewRouteContext()
 	route.URLParams.Add("extensionID", extensionID)
 	ctx := context.WithValue(req.Context(), chi.RouteCtxKey, route)
-	ctx = context.WithValue(ctx, claimsContextKey{}, map[string]any{"sub": userID})
+	ctx = actingAs(ctx, userID, "owner")
 	response := httptest.NewRecorder()
 	s.softphoneConfig(response, req.WithContext(ctx))
 	if response.Code != http.StatusServiceUnavailable {
@@ -453,7 +452,7 @@ func TestSoftphoneConfigUsesEncryptedAssignedExtensionCredential(t *testing.T) {
 	route := chi.NewRouteContext()
 	route.URLParams.Add("extensionID", extensionID)
 	ctx := context.WithValue(req.Context(), chi.RouteCtxKey, route)
-	ctx = context.WithValue(ctx, claimsContextKey{}, map[string]any{"sub": userID})
+	ctx = actingAs(ctx, userID, "owner")
 	response := httptest.NewRecorder()
 	s.softphoneConfig(response, req.WithContext(ctx))
 	if response.Code != http.StatusOK {
@@ -490,7 +489,7 @@ func TestSoftphoneConfigMintsScopedEphemeralTURNCredentials(t *testing.T) {
 	route := chi.NewRouteContext()
 	route.URLParams.Add("extensionID", extensionID)
 	ctx := context.WithValue(req.Context(), chi.RouteCtxKey, route)
-	ctx = context.WithValue(ctx, claimsContextKey{}, map[string]any{"sub": userID})
+	ctx = actingAs(ctx, userID, "owner")
 	response := httptest.NewRecorder()
 	s.softphoneConfig(response, req.WithContext(ctx))
 	if response.Code != http.StatusOK {
@@ -608,7 +607,7 @@ func TestSIPWebSocketProxyChecksOriginAndSIPProtocol(t *testing.T) {
 		req.Header.Set("Upgrade", "websocket")
 		req.Header.Set("Sec-WebSocket-Version", "13")
 		req.Header.Set("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
-		return req
+		return req.WithContext(actingAs(req.Context(), "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", "owner"))
 	}
 
 	deniedOrigin := httptest.NewRecorder()
@@ -638,7 +637,7 @@ func TestSIPWebSocketProxyRequiresAnActiveAssignedExtension(t *testing.T) {
 	req.Header.Set("Sec-WebSocket-Version", "13")
 	req.Header.Set("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
 	req.Header.Set("Sec-WebSocket-Protocol", "sip")
-	req = req.WithContext(context.WithValue(req.Context(), claimsContextKey{}, map[string]any{"sub": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"}))
+	req = req.WithContext(actingAs(req.Context(), "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", "owner"))
 	resp := httptest.NewRecorder()
 	s.sipWebSocketProxy(resp, req)
 	if resp.Code != http.StatusForbidden {
@@ -688,7 +687,7 @@ func TestSIPWebSocketProxyUpgradesAndRelaysToAsterisk(t *testing.T) {
 	cfg.HTTP.AllowedOrigins = []string{origin}
 	cfg.Asterisk.SIPWebSocketURL = "ws://asterisk.internal:8088/ws"
 	s := New(cfg, zap.NewNop(), events.NewBus())
-	s.assignedExtensions = assignedExtensionStub{provisioned: []extensions.Extension{{ID: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb", Number: "1001", ProvisioningState: "active"}}}
+	s.assignedExtensions = assignedExtensionStub{provisioned: []extensions.Extension{{ID: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb", Number: "1001", ProvisioningState: "active", SoftphoneEnabled: true}}}
 	asteriskSide, asteriskClient := newPipeWebSocketPair(t)
 	s.sipWebSocketDial = func(_ context.Context, endpoint string) (*websocket.Conn, error) {
 		if endpoint != cfg.Asterisk.SIPWebSocketURL {
@@ -698,7 +697,7 @@ func TestSIPWebSocketProxyUpgradesAndRelaysToAsterisk(t *testing.T) {
 	}
 	browser := startPipeWebSocketHandler(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		r.RemoteAddr = "127.0.0.1:1234"
-		r = r.WithContext(context.WithValue(r.Context(), claimsContextKey{}, map[string]any{"sub": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"}))
+		r = r.WithContext(actingAs(r.Context(), "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", "owner"))
 		s.sipWebSocketProxy(w, r)
 	}))
 	defer browser.Close()
@@ -802,4 +801,60 @@ func startPipeWebSocketHandler(t *testing.T, handler http.Handler) *websocket.Co
 		t.Fatal(err)
 	}
 	return client
+}
+
+// actingAs is the context the auth and tenant middleware leave for a handler:
+// a signed-in account with a role in tenant 1.
+func actingAs(ctx context.Context, userID, role string) context.Context {
+	ctx = context.WithValue(ctx, claimsContextKey{}, map[string]any{"sub": userID})
+	return context.WithValue(ctx, tenantContextKey{}, &tenantContext{Tenant: extensions.Tenant{ID: "dddddddd-dddd-4ddd-8ddd-dddddddddddd", Number: 1, Name: "Default"}, Role: role})
+}
+
+func TestProxyRefusesCallingAndTransferringWithoutPermission(t *testing.T) {
+	for _, method := range []string{"INVITE", "REFER"} {
+		t.Run(method, func(t *testing.T) {
+			browserProxy, browserClient := newPipeWebSocketPair(t)
+			asteriskProxy, asteriskPeer := newPipeWebSocketPair(t)
+			done := make(chan struct{})
+			go func() {
+				proxyWebSocketPair(browserProxy, asteriskProxy, false)
+				close(done)
+			}()
+			defer func() {
+				_ = browserClient.Close()
+				_ = asteriskPeer.Close()
+				<-done
+			}()
+			request := method + " sip:1002@example.test SIP/2.0\r\nCall-ID: call-1\r\nCSeq: 2 " + method + "\r\nContent-Length: 0\r\n\r\n"
+			if err := browserClient.WriteMessage(websocket.TextMessage, []byte(request)); err != nil {
+				t.Fatal(err)
+			}
+			_ = browserClient.SetReadDeadline(time.Now().Add(2 * time.Second))
+			_, message, err := browserClient.ReadMessage()
+			if err != nil {
+				t.Fatalf("no refusal for %s: %v", method, err)
+			}
+			if !strings.HasPrefix(string(message), "SIP/2.0 403 Forbidden") {
+				t.Fatalf("browser received %q", message)
+			}
+		})
+	}
+}
+
+func TestPublicStatusSaysWhenSomethingIsDownWithoutNamingIt(t *testing.T) {
+	for state, want := range map[string]string{"connected": "up", "checking": "up", "not_configured": "up", "disconnected": "degraded", "unavailable": "degraded"} {
+		s := New(&config.Config{}, zap.NewNop(), events.NewBus())
+		s.SetServiceStatus(func() any {
+			return map[string]any{"database": map[string]string{"state": "connected"}, "asterisk_ari": map[string]string{"state": state, "last_error": "secret detail"}}
+		})
+		recorder := httptest.NewRecorder()
+		s.writePublicStatus(recorder, httptest.NewRequest(http.MethodGet, "/v1/status", nil))
+		var body map[string]any
+		if err := json.Unmarshal(recorder.Body.Bytes(), &body); err != nil {
+			t.Fatal(err)
+		}
+		if body["state"] != want || len(body) != 3 {
+			t.Fatalf("component %s: status=%v, want only state=%q, service and time", state, body, want)
+		}
+	}
 }

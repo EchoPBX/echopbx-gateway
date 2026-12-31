@@ -28,7 +28,7 @@ func (s *Server) listMyCalls(w http.ResponseWriter, r *http.Request) {
 	if !s.ensureCallStore(w) {
 		return
 	}
-	records, total, err := s.extensions.ListCalls(r.Context(), userID, limit, offset, from, to)
+	records, total, err := s.extensions.ListCalls(r.Context(), requestTenant(r).Tenant.ID, userID, limit, offset, from, to)
 	if err != nil {
 		s.log.Warn("list calls failed", zap.Error(err))
 		http.Error(w, "unable to load calls", http.StatusInternalServerError)
@@ -96,6 +96,10 @@ func (s *Server) recordMyCall(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	number, err := extensions.NormalizeDialNumber(body.RemoteNumber)
+	// A caller may hide their number; the call still belongs in the history.
+	if body.RemoteNumber == "anonymous" && body.Direction == "incoming" {
+		number, err = body.RemoteNumber, nil
+	}
 	if err != nil || !uuidPattern.MatchString(body.ExtensionID) || !extensions.ValidCallDirection(body.Direction) || !extensions.ValidCallDisposition(body.Disposition) {
 		http.Error(w, "enter a valid call record", http.StatusBadRequest)
 		return
@@ -112,7 +116,7 @@ func (s *Server) recordMyCall(w http.ResponseWriter, r *http.Request) {
 	if !s.ensureCallStore(w) {
 		return
 	}
-	record, err := s.extensions.RecordCall(r.Context(), userID, body.ExtensionID, body.Direction, number, body.Disposition, body.StartedAt.UTC(), body.EndedAt.UTC())
+	record, err := s.extensions.RecordCall(r.Context(), requestTenant(r).Tenant.ID, userID, body.ExtensionID, body.Direction, number, body.Disposition, body.StartedAt.UTC(), body.EndedAt.UTC())
 	if errors.Is(err, sql.ErrNoRows) {
 		http.Error(w, "extension is not assigned to this account", http.StatusForbidden)
 		return
@@ -132,7 +136,7 @@ func (s *Server) listMyContacts(w http.ResponseWriter, r *http.Request) {
 	if !ok || !s.ensureCallStore(w) {
 		return
 	}
-	contacts, err := s.extensions.ListContacts(r.Context(), userID)
+	contacts, err := s.extensions.ListContacts(r.Context(), requestTenant(r).Tenant.ID, userID)
 	if err != nil {
 		s.log.Warn("list contacts failed", zap.Error(err))
 		http.Error(w, "unable to load address book", http.StatusInternalServerError)
@@ -163,7 +167,7 @@ func (s *Server) saveMyContact(w http.ResponseWriter, r *http.Request) {
 	if !s.ensureCallStore(w) {
 		return
 	}
-	contact, err := s.extensions.SaveContact(r.Context(), userID, name, number)
+	contact, err := s.extensions.SaveContact(r.Context(), requestTenant(r).Tenant.ID, userID, name, number)
 	if err != nil {
 		s.log.Warn("save contact failed", zap.Error(err))
 		http.Error(w, "unable to save contact", http.StatusInternalServerError)
@@ -187,7 +191,7 @@ func (s *Server) deleteMyContact(w http.ResponseWriter, r *http.Request) {
 	if !s.ensureCallStore(w) {
 		return
 	}
-	deleted, err := s.extensions.DeleteContact(r.Context(), userID, contactID)
+	deleted, err := s.extensions.DeleteContact(r.Context(), requestTenant(r).Tenant.ID, userID, contactID)
 	if err != nil {
 		s.log.Warn("delete contact failed", zap.Error(err))
 		http.Error(w, "unable to delete contact", http.StatusInternalServerError)
@@ -213,10 +217,10 @@ func (s *Server) listUserCalls(w http.ResponseWriter, r *http.Request) {
 	if !s.ensureCallStore(w) {
 		return
 	}
-	if !s.userAccountExists(w, r, userID) {
+	if !s.isTenantMember(w, r, userID) {
 		return
 	}
-	records, total, err := s.extensions.ListCalls(r.Context(), userID, limit, offset, from, to)
+	records, total, err := s.extensions.ListCalls(r.Context(), requestTenant(r).Tenant.ID, userID, limit, offset, from, to)
 	if err != nil {
 		s.log.Warn("list user calls failed", zap.Error(err))
 		http.Error(w, "unable to load calls", http.StatusInternalServerError)
@@ -227,10 +231,10 @@ func (s *Server) listUserCalls(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) listUserContacts(w http.ResponseWriter, r *http.Request) {
 	userID, ok := s.ownerUserID(w, r)
-	if !ok || !s.ensureCallStore(w) || !s.userAccountExists(w, r, userID) {
+	if !ok || !s.ensureCallStore(w) || !s.isTenantMember(w, r, userID) {
 		return
 	}
-	contacts, err := s.extensions.ListContacts(r.Context(), userID)
+	contacts, err := s.extensions.ListContacts(r.Context(), requestTenant(r).Tenant.ID, userID)
 	if err != nil {
 		s.log.Warn("list user contacts failed", zap.Error(err))
 		http.Error(w, "unable to load address book", http.StatusInternalServerError)
@@ -241,10 +245,10 @@ func (s *Server) listUserContacts(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) saveUserContact(w http.ResponseWriter, r *http.Request) {
 	userID, name, number, ok := s.ownerContactChange(w, r)
-	if !ok || !s.ensureCallStore(w) || !s.userAccountExists(w, r, userID) {
+	if !ok || !s.ensureCallStore(w) || !s.isTenantMember(w, r, userID) {
 		return
 	}
-	contact, err := s.extensions.SaveContact(r.Context(), userID, name, number)
+	contact, err := s.extensions.SaveContact(r.Context(), requestTenant(r).Tenant.ID, userID, name, number)
 	if err != nil {
 		s.log.Warn("save user contact failed", zap.Error(err))
 		http.Error(w, "unable to save contact", http.StatusInternalServerError)
@@ -265,10 +269,10 @@ func (s *Server) updateUserContact(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid contact id", http.StatusBadRequest)
 		return
 	}
-	if !s.ensureCallStore(w) || !s.userAccountExists(w, r, userID) {
+	if !s.ensureCallStore(w) || !s.isTenantMember(w, r, userID) {
 		return
 	}
-	contact, err := s.extensions.UpdateContact(r.Context(), userID, contactID, name, number)
+	contact, err := s.extensions.UpdateContact(r.Context(), requestTenant(r).Tenant.ID, userID, contactID, name, number)
 	if errors.Is(err, sql.ErrNoRows) {
 		http.NotFound(w, r)
 		return
@@ -298,10 +302,10 @@ func (s *Server) deleteUserContact(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid contact id", http.StatusBadRequest)
 		return
 	}
-	if !s.ensureCallStore(w) || !s.userAccountExists(w, r, userID) {
+	if !s.ensureCallStore(w) || !s.isTenantMember(w, r, userID) {
 		return
 	}
-	deleted, err := s.extensions.DeleteContact(r.Context(), userID, contactID)
+	deleted, err := s.extensions.DeleteContact(r.Context(), requestTenant(r).Tenant.ID, userID, contactID)
 	if err != nil {
 		s.log.Warn("delete user contact failed", zap.Error(err))
 		http.Error(w, "unable to delete contact", http.StatusInternalServerError)
@@ -340,9 +344,7 @@ func (s *Server) ownerContactChange(w http.ResponseWriter, r *http.Request) (use
 }
 
 func (s *Server) ownerUserID(w http.ResponseWriter, r *http.Request) (string, bool) {
-	claims, _ := r.Context().Value(claimsContextKey{}).(map[string]any)
-	role, _ := claims["role"].(string)
-	if !strings.EqualFold(strings.TrimSpace(role), "owner") {
+	if !requestTenant(r).isOwner() {
 		http.Error(w, "owner access is required", http.StatusForbidden)
 		return "", false
 	}
@@ -354,18 +356,23 @@ func (s *Server) ownerUserID(w http.ResponseWriter, r *http.Request) (string, bo
 	return userID, true
 }
 
-func (s *Server) userAccountExists(w http.ResponseWriter, r *http.Request, userID string) bool {
-	_, err := s.extensions.GetUser(r.Context(), userID)
+func (s *Server) tenantMember(w http.ResponseWriter, r *http.Request, userID string) (extensions.User, bool) {
+	user, err := s.extensions.GetUser(r.Context(), requestTenant(r).Tenant.ID, userID)
 	if errors.Is(err, sql.ErrNoRows) {
 		http.NotFound(w, r)
-		return false
+		return user, false
 	}
 	if err != nil {
 		s.log.Warn("load user failed", zap.Error(err))
 		http.Error(w, "unable to load user", http.StatusInternalServerError)
-		return false
+		return user, false
 	}
-	return true
+	return user, true
+}
+
+func (s *Server) isTenantMember(w http.ResponseWriter, r *http.Request, userID string) bool {
+	_, ok := s.tenantMember(w, r, userID)
+	return ok
 }
 
 func (s *Server) requireOwnCalls(w http.ResponseWriter, r *http.Request, write bool) (string, bool) {

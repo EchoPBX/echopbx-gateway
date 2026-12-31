@@ -56,6 +56,8 @@ type References struct {
 	EndpointExists func(endpointID string) (bool, error)
 	ContextExists  func(contextName string) (bool, error)
 	RouteSteps     func(contextName, extension string) (int, bool, error)
+	// GotoAllowed limits which contexts a goto may name. Nil allows any.
+	GotoAllowed func(contextName string) (bool, error)
 }
 
 type ImportError struct{ Reason string }
@@ -68,7 +70,7 @@ var (
 	contextPattern  = regexp.MustCompile(`^echopbx-[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?$`)
 	literalPattern  = regexp.MustCompile(`^[0-9]{1,16}$`)
 	asteriskPattern = regexp.MustCompile(`^_[0-9XZN.*#]{1,16}$`)
-	endpointPattern = regexp.MustCompile(`^echopbx_[0-9]{2,12}$`)
+	endpointPattern = regexp.MustCompile(`^echopbx_(?:t[0-9]{3}_)?[0-9]{2,12}$`)
 	mediaPattern    = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_./-]{0,63}$`)
 )
 
@@ -78,8 +80,8 @@ func ValidExtension(extension string) bool {
 	return literalPattern.MatchString(extension) || asteriskPattern.MatchString(extension)
 }
 
-// gotoFields reads the three Goto parameters. They are free text: EchoPBX does
-// not check that the destination exists. The characters are limited to what
+// gotoFields reads the three Goto parameters. They are free text: only the
+// context is checked, and only when References.GotoAllowed is set. The characters are limited to what
 // Asterisk can store in one application argument.
 func gotoFields(step Step) (string, string, string, bool) {
 	contextName := strings.TrimSpace(step.Context)
@@ -228,7 +230,16 @@ func validateStepReference(route Route, index int, step Step, refs *References) 
 			return invalid(where + " rings an extension EchoPBX does not have")
 		}
 	case "goto":
-		return nil
+		if refs.GotoAllowed == nil {
+			return nil
+		}
+		ok, err := refs.GotoAllowed(strings.TrimSpace(step.Context))
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return invalid(where + " jumps to a context this tenant does not have")
+		}
 	}
 	return nil
 }
@@ -317,6 +328,16 @@ func importStep(priority Application) (Step, error) {
 		}
 		return step, nil
 	case "NoOp":
+		if rest, ok := strings.CutPrefix(data, noDevice); ok {
+			id, timeout, hasTimeout := strings.Cut(rest, ",")
+			target := "PJSIP/" + id
+			if hasTimeout {
+				target += "," + timeout
+			}
+			if endpoint, seconds, ok := parseDial(target); ok && endpoint == id {
+				return Step{Kind: "dial", EndpointID: endpoint, Timeout: seconds}, nil
+			}
+		}
 		if strings.ContainsAny(data, ",;\"\r\n") || utf8.RuneCountInString(data) > maxNoOpRunes {
 			return Step{}, ImportError{Reason: "NoOp uses text this editor does not keep"}
 		}
@@ -328,11 +349,11 @@ func importStep(priority Application) (Step, error) {
 
 func parseDial(data string) (string, int, bool) {
 	parts := strings.Split(data, ",")
-	if len(parts) > 2 || !strings.HasPrefix(parts[0], "PJSIP/") {
+	if len(parts) > 2 {
 		return "", 0, false
 	}
-	endpoint := strings.TrimPrefix(parts[0], "PJSIP/")
-	if !endpointPattern.MatchString(endpoint) {
+	endpoint, ok := dialedEndpoint(parts[0])
+	if !ok {
 		return "", 0, false
 	}
 	if len(parts) == 1 {

@@ -1,4 +1,5 @@
-// echopbx-bootstrap-owner creates the first local owner after applying DB migrations.
+// echopbx-bootstrap-owner creates the first local account after applying DB
+// migrations: a platform admin who owns tenant 1.
 // It refuses to run once any user exists and never accepts a password on argv.
 package main
 
@@ -60,6 +61,6 @@ func main() {
 	if err != nil {
 		fatal(err)
 	}
-	fmt.Printf("Created initial EchoPBX owner %s (%s). Keep this command and terminal session private.\n", user.Email, user.ID)
+	fmt.Printf("Created initial EchoPBX platform admin and Default tenant owner %s (%s). Keep this command and terminal session private.\n", user.Email, user.ID)
 }
 func fatal(err error) { fmt.Fprintln(os.Stderr, strings.TrimSpace(err.Error())); os.Exit(1) }

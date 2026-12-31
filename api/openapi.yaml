@@ -2,6 +2,12 @@ openapi: 3.0.3
 info:
   title: EchoPBX Gateway API
   version: 0.1.0
+  description: >-
+    Tenant routes (users, roles, permissions, extensions, me/*, calls, dialplan,
+    sip-trunks, softphone, invites) act in the tenant named by the
+    X-EchoPBX-Tenant header (?tenant= on /v1/softphone/ws only). A member of
+    exactly one tenant may omit it. Missing and not inferable: 400 "tenant
+    required". Not a member: 403. Platform admins act as owner in every tenant.
 servers:
   - url: http://localhost:8080
 paths:
@@ -72,7 +78,7 @@ paths:
     get:
       security: [{ bearerAuth: [] }, { sessionCookie: [] }]
       responses:
-        '200': { description: Current authenticated user }
+        '200': { description: 'Account, platformAdmin, memberships, and the tenant, role and permissions for the tenant header' }
         '401': { description: No active session }
   /v1/permissions:
     get:
@@ -104,7 +110,7 @@ paths:
       responses:
         '204': { description: Role created }
         '400': { description: Invalid role or permission }
-        '403': { description: system.roles.manage required }
+        '403': { description: 'system.roles.manage required; only owners and admins grant permissions they do not hold' }
   /v1/roles/assignable:
     get:
       summary: List role names available for user assignment
@@ -125,7 +131,7 @@ paths:
             schema: { type: object, required: [permissions], properties: { name: { type: string }, description: { type: string }, permissions: { type: array, items: { type: string } } } }
       responses:
         '204': { description: Role updated }
-        '403': { description: system.roles.manage required }
+        '403': { description: 'system.roles.manage required; only owners and admins grant permissions they do not hold' }
         '404': { description: Custom role not found or system role is read-only }
     delete:
       summary: Delete an unassigned custom role
@@ -208,7 +214,7 @@ paths:
         '503': { description: SIP signaling proxy is not configured }
   /v1/users:
     get:
-      summary: List active users for assignment administration
+      summary: List the tenant's members
       security: [{ bearerAuth: [] }, { sessionCookie: [] }]
       responses:
         '200': { description: Active users }
@@ -220,10 +226,20 @@ paths:
       parameters:
         - { name: userID, in: path, required: true, schema: { type: string, format: uuid } }
       responses:
-        '200': { description: User details }
+        '200': { description: User details; role is the role in the tenant }
         '400': { description: Invalid user id }
         '403': { description: users.manage required }
-        '404': { description: User not found or inactive }
+        '404': { description: Not a member of the tenant }
+    delete:
+      summary: Remove a member from the tenant; the account is kept
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      parameters:
+        - { name: userID, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '204': { description: Membership, assignments and contacts removed }
+        '403': { description: 'users.manage required; only owners remove owners, only owners and admins remove admins' }
+        '404': { description: Not a member of the tenant }
+        '409': { description: Yourself, or the last owner or admin }
   /v1/users/{userID}/role:
     put:
       summary: Assign a role to an active user
@@ -238,8 +254,9 @@ paths:
       responses:
         '204': { description: User role updated }
         '400': { description: Invalid or unknown role }
-        '403': { description: users.manage required }
-        '409': { description: User not found or last owner/admin cannot be demoted }
+        '403': { description: 'users.manage required; only owners change the owner role, only owners and admins change the admin role, others give only roles within their own permissions' }
+        '404': { description: Not a member of the tenant }
+        '409': { description: The last owner or admin cannot be demoted }
   /v1/extensions:
     get:
       summary: List enabled extensions for assignment administration
@@ -267,6 +284,58 @@ paths:
         '403': { description: extensions.manage required }
         '409': { description: Extension number already exists }
         '503': { description: Credential encryption key is not configured }
+  /v1/extensions/{extensionID}:
+    patch:
+      summary: Rename an extension or switch its devices and outside calls
+      description: Extension objects carry softphoneEnabled, externalSipEnabled and outsideCallsEnabled. Repeating the request applies the switches to Asterisk again. Switching the softphone off closes its connections, also when the response is 502.
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      parameters:
+        - { name: extensionID, in: path, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              minProperties: 1
+              properties:
+                name: { type: string, maxLength: 100 }
+                softphoneEnabled: { type: boolean }
+                externalSipEnabled: { type: boolean }
+                outsideCallsEnabled:
+                  type: boolean
+                  description: 'May dial 0 and a number through the tenant''s GXW4108 lines. Off by default.'
+      responses:
+        '200': { description: The updated extension }
+        '400': { description: Invalid request }
+        '403': { description: extensions.manage required }
+        '404': { description: Extension not found }
+        '502': { description: Saved, but Asterisk could not be updated; retry }
+        '503': { description: Credential encryption key is not configured }
+  /v1/extensions/{extensionID}/sip-account:
+    post:
+      summary: Generate a new password for the external SIP account
+      description: For extensions.manage, or a user assigned to the extension with calls.register_extension and calls.make_call. The password is returned only by this response. EchoPBX records who was given it, and replaces it when that user loses access.
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      parameters:
+        - { name: extensionID, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '200':
+          description: The account
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  server: { type: string }
+                  username: { type: string }
+                  password: { type: string }
+                  transport: { type: string, enum: [udp, tcp, tls] }
+        '403': { description: Not permitted for this extension, or insecure transport }
+        '404': { description: Extension not found }
+        '409': { description: The account is off, or the tenant is not in Asterisk }
+        '502': { description: Asterisk could not be updated; no new password }
+        '503': { description: Realtime, encryption key or SIP address is not configured }
   /v1/extensions/{extensionID}/provision:
     post:
       summary: Retry PJSIP Realtime provisioning for an internal extension
@@ -283,7 +352,11 @@ paths:
   /v1/dialplan:
     get:
       summary: List EchoPBX-managed Asterisk Realtime dialplan rules
-      description: Returns only rows in the reserved echopbx-* contexts.
+      description: >-
+        Returns only rows in the reserved echopbx-* contexts. The inbound contexts
+        and outside-call patterns EchoPBX generates for lines are not listed. Saving
+        or deleting the _0, _X and _. patterns of the phone context is refused (409),
+        as is a goto on a route that a line rings.
       security: [{ bearerAuth: [] }, { sessionCookie: [] }]
       responses:
         '200': { description: EchoPBX Realtime dialplan rules }
@@ -291,14 +364,24 @@ paths:
         '503': { description: Asterisk Realtime database is not configured or unavailable }
   /v1/sip-trunks:
     get:
-      summary: List configured SIP trunks and domains
+      summary: List SIP trunks and GXW4108 lines
       security: [{ bearerAuth: [] }, { sessionCookie: [] }]
       responses:
-        '200': { description: SIP trunk configuration; secret values are never returned }
+        '200':
+          description: Trunks of the tenant; secret values are never returned
+          content:
+            application/json:
+              schema: { type: array, items: { $ref: '#/components/schemas/SIPTrunk' } }
         '403': { description: trunks.manage required }
     post:
-      summary: Create a generic or Twilio SIP trunk/domain
-      description: Credentials are encrypted at rest; the trunk remains pending until Asterisk Realtime projection is implemented.
+      summary: Add a generic or Twilio trunk, or a GXW4108 FXO line
+      description: >-
+        A generic or Twilio trunk needs sipDomain; its credentials are encrypted and
+        it stays pending, because it is never sent to Asterisk. A gxw4108 line takes
+        only name, provider and inboundNumber: EchoPBX creates its SIP user and
+        password. The line is published at once when ASTERISK_TENANT_CONTEXTS is on
+        (provisioningState active or error), and stays pending otherwise. Use
+        sip-account to get its password.
       security: [{ bearerAuth: [] }, { sessionCookie: [] }]
       requestBody:
         required: true
@@ -306,26 +389,38 @@ paths:
           application/json:
             schema:
               type: object
-              required: [name, sipDomain, authType]
+              required: [name]
               properties:
-                name: { type: string }
-                provider: { type: string, enum: [generic, twilio] }
+                name: { type: string, maxLength: 100 }
+                provider: { type: string, enum: [generic, twilio, gxw4108], default: generic }
+                inboundNumber:
+                  type: string
+                  pattern: '^[0-9]{1,20}$'
+                  description: 'gxw4108 only, required: a number with a route in the tenant''s phone context, without a goto step'
                 sipDomain: { type: string, example: example.sip.twilio.com }
                 outboundProxy: { type: string }
                 authType: { type: string, enum: [ip_acl, credentials] }
                 authUsername: { type: string }
                 password: { type: string, format: password, writeOnly: true }
       responses:
-        '201': { description: Created SIP trunk; secret never included in response }
-        '400': { description: Invalid trunk configuration }
-        '403': { description: trunks.manage or secure transport required }
+        '201':
+          description: Created; the secret is never included
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SIPTrunk' }
+        '400': { description: Invalid configuration, a field a line does not take, or an inbound number that cannot be rung }
+        '403': { description: trunks.manage, allowed origin and secure transport required }
+        '409': { description: Name already in use }
         '503': { description: Secret encryption or database is not configured }
   /v1/sip-trunks/{trunkID}:
     parameters:
       - { name: trunkID, in: path, required: true, schema: { type: string, format: uuid } }
     put:
-      summary: Update SIP trunk configuration
-      description: Leave password blank to preserve the existing encrypted credential; set authType to ip_acl to remove it.
+      summary: Update a trunk or a line
+      description: >-
+        For a gxw4108 line send name and inboundNumber, both required. For other
+        trunks leave password blank to keep the stored credential, or set authType to
+        ip_acl to remove it.
       security: [{ bearerAuth: [] }, { sessionCookie: [] }]
       requestBody:
         required: true
@@ -333,14 +428,58 @@ paths:
           application/json:
             schema: { type: object }
       responses:
-        '204': { description: SIP trunk updated }
+        '204': { description: Updated }
+        '400': { description: Invalid configuration }
         '404': { description: Trunk not found }
+        '409': { description: Name in use, or a change to or from gxw4108 }
+        '502': { description: Line saved, but Asterisk could not be updated; retry }
     delete:
-      summary: Delete SIP trunk configuration
+      summary: Delete a trunk or a line
+      description: A published line is removed from Asterisk first, also when ASTERISK_TENANT_CONTEXTS has been turned off since.
       security: [{ bearerAuth: [] }, { sessionCookie: [] }]
       responses:
-        '204': { description: Trunk removed }
+        '204': { description: Removed }
         '404': { description: Trunk not found }
+        '502': { description: Asterisk could not be updated; the line is kept in state error }
+  /v1/sip-trunks/{trunkID}/sip-account:
+    post:
+      summary: Generate a new password for a GXW4108 line
+      description: The password is returned only by this response. The earlier password stops working and the gateway's registration is dropped.
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      parameters:
+        - { name: trunkID, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '200':
+          description: The account to enter on the GXW4108
+          headers:
+            Cache-Control: { schema: { type: string }, example: 'no-store, private' }
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  server: { type: string }
+                  username: { type: string }
+                  password: { type: string }
+                  transport: { type: string, enum: [udp, tcp, tls] }
+        '403': { description: trunks.manage, allowed origin and secure transport required }
+        '404': { description: Not a line of this tenant }
+        '409': { description: ASTERISK_TENANT_CONTEXTS is off }
+        '502': { description: Asterisk could not be updated; no new password }
+        '503': { description: Realtime, encryption key or SIP address is not configured }
+  /v1/sip-trunks/{trunkID}/provision:
+    post:
+      summary: Publish a GXW4108 line again
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      parameters:
+        - { name: trunkID, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '204': { description: Published and marked active }
+        '403': { description: trunks.manage required }
+        '404': { description: Not a line of this tenant }
+        '409': { description: ASTERISK_TENANT_CONTEXTS is off }
+        '502': { description: Asterisk could not be updated; the line stays in state error }
+        '503': { description: Realtime database or encryption key is not configured }
   /v1/users/{userID}/extensions:
     get:
       summary: List one user's enabled extension assignments
@@ -369,7 +508,167 @@ paths:
         '204': { description: Assignment removed }
         '403': { description: users.manage required }
         '404': { description: Assignment not found }
+  /v1/platform/tenants:
+    get:
+      summary: List tenants
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      responses:
+        '200': { description: "[{id,number,name,members,extensions}]" }
+        '403': { description: Platform administrator or allowed browser origin required }
+    post:
+      summary: Create a tenant with the owner, admin, supervisor and agent roles
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object, required: [name], properties: { name: { type: string, maxLength: 80 } } }
+      responses:
+        '201': { description: "{id,number,name}" }
+        '400': { description: Invalid name }
+        '403': { description: Platform administrator or allowed browser origin required }
+        '409': { description: Duplicate name or no tenant numbers left }
+  /v1/platform/tenants/{tenantID}:
+    parameters:
+      - { name: tenantID, in: path, required: true, schema: { type: string, format: uuid } }
+    put:
+      summary: Rename a tenant
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object, required: [name], properties: { name: { type: string, maxLength: 80 } } }
+      responses:
+        '200': { description: "{id,number,name}" }
+        '403': { description: Platform administrator or allowed browser origin required }
+        '404': { description: Unknown tenant }
+        '409': { description: Duplicate name }
+    delete:
+      summary: Delete an empty tenant
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      responses:
+        '204': { description: Deleted }
+        '403': { description: Platform administrator or allowed browser origin required }
+        '404': { description: Unknown tenant }
+        '409': { description: Tenant 1, or it still has extensions or trunks }
+  /v1/platform/users:
+    get:
+      summary: List accounts and their memberships
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      responses:
+        '200': { description: "[{id,email,name,platformAdmin,memberships}]" }
+        '403': { description: Platform administrator or allowed browser origin required }
+  /v1/platform/users/{userID}:
+    parameters:
+      - { name: userID, in: path, required: true, schema: { type: string, format: uuid } }
+    put:
+      summary: Grant or remove platform administration
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object, required: [platformAdmin], properties: { platformAdmin: { type: boolean } } }
+      responses:
+        '204': { description: Saved }
+        '403': { description: Platform administrator or allowed browser origin required }
+        '404': { description: Unknown account }
+        '409': { description: Last platform admin }
+    delete:
+      summary: Delete an account
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      responses:
+        '204': { description: Deleted }
+        '403': { description: Platform administrator or allowed browser origin required }
+        '404': { description: Unknown account }
+        '409': { description: "Yourself, the last platform admin, or the last owner or admin of a tenant" }
+  /v1/platform/invites:
+    post:
+      summary: Invite an email address into one or more tenants
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object, required: [email, tenants], properties: { email: { type: string, format: email }, tenants: { type: array, items: { type: object, required: [tenantId, role], properties: { tenantId: { type: string, format: uuid }, role: { type: string } } } } } }
+      responses:
+        '201': { description: "{id,email,expiresAt,token}; the token is shown once" }
+        '400': { description: Invalid email, tenant or role }
+        '403': { description: Platform administrator or allowed browser origin required }
+  /v1/invites:
+    get:
+      summary: List the tenant's pending invites
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      responses:
+        '200': { description: "[{id,email,role,expiresAt}]" }
+        '403': { description: users.manage required }
+    post:
+      summary: Invite an email address into the tenant for 7 days
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object, required: [email, role], properties: { email: { type: string, format: email }, role: { type: string } } }
+      responses:
+        '201': { description: "{id,email,expiresAt,token}; the token is shown once" }
+        '400': { description: Invalid email or role }
+        '403': { description: users.manage required; only owners invite owners, only owners and admins invite admins, others only roles within their own permissions }
+  /v1/invites/{id}:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+    delete:
+      summary: Withdraw a pending invite
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      responses:
+        '204': { description: Withdrawn }
+        '403': { description: users.manage required }
+        '404': { description: No such pending invite }
+  /v1/invite/{token}:
+    parameters:
+      - { name: token, in: path, required: true, schema: { type: string } }
+    get:
+      summary: Show a pending invite
+      security: []
+      responses:
+        '200': { description: "{email,tenants:[{name,role}],accountExists,localSignup}" }
+        '404': { description: "Unknown, used or expired" }
+  /v1/invite/{token}/accept:
+    parameters:
+      - { name: token, in: path, required: true, schema: { type: string } }
+    post:
+      summary: Accept an invite
+      description: With a session whose email matches, joins the tenants (no body). Without a session, with local sign-in and no account, name and password create the account and sign it in.
+      security: [{}, { sessionCookie: [] }, { bearerAuth: [] }]
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: { type: object, required: [name, password], properties: { name: { type: string }, password: { type: string, format: password, minLength: 12, maxLength: 72 } } }
+      responses:
+        '204': { description: Accepted }
+        '400': { description: Invalid name or password }
+        '401': { description: Sign in first }
+        '403': { description: Invite is for a different email, or origin rejected }
+        '404': { description: 'Unknown, used or expired' }
+        '429': { description: Rate limit exceeded }
 components:
+  schemas:
+    SIPTrunk:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        name: { type: string }
+        provider: { type: string, enum: [generic, twilio, gxw4108] }
+        sipDomain: { type: string, description: Empty for a line }
+        outboundProxy: { type: string }
+        authType: { type: string, enum: [ip_acl, credentials] }
+        authUsername: { type: string, description: A line's SIP user }
+        hasCredentials: { type: boolean }
+        enabled: { type: boolean }
+        provisioningState: { type: string, enum: [pending, active, error] }
+        inboundNumber: { type: string, description: Lines only }
   securitySchemes:
     bearerAuth:
       type: http

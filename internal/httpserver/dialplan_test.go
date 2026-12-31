@@ -46,6 +46,6 @@ func dialplanRequest(method, target, contextName, extension, body string) *http.
 	route.URLParams.Add("context", contextName)
 	route.URLParams.Add("extension", extension)
 	ctx := context.WithValue(req.Context(), chi.RouteCtxKey, route)
-	ctx = context.WithValue(ctx, claimsContextKey{}, map[string]any{"sub": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", "role": "owner"})
+	ctx = actingAs(ctx, "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", "owner")
 	return req.WithContext(ctx)
 }

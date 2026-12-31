@@ -33,6 +33,13 @@ type Config struct {
 	AsteriskRealtime struct {
 		PJSIPTransport string `yaml:"pjsip_transport"`
 		PJSIPContext   string `yaml:"pjsip_context"`
+		// SIPTransport is the PJSIP transport of external SIP accounts and
+		// SIPAddress the server their owners are told to use.
+		SIPTransport string `yaml:"sip_transport"`
+		SIPAddress   string `yaml:"sip_address"`
+		// TenantContexts lets extensions of tenants 2+ register and call in their
+		// own Asterisk contexts. Off by default: only tenant 1 is written to Asterisk.
+		TenantContexts bool `yaml:"tenant_contexts"`
 	} `yaml:"asterisk_realtime"`
 	Asterisk struct {
 		SIPWebSocketURL string `yaml:"sip_websocket_url"`
@@ -190,6 +197,15 @@ func Load(path string) (*Config, error) {
 	if v := os.Getenv("ASTERISK_RT_PJSIP_CONTEXT"); v != "" {
 		c.AsteriskRealtime.PJSIPContext = v
 	}
+	if v := os.Getenv("ASTERISK_SIP_TRANSPORT"); v != "" {
+		c.AsteriskRealtime.SIPTransport = v
+	}
+	if v := os.Getenv("ASTERISK_SIP_ADDRESS"); v != "" {
+		c.AsteriskRealtime.SIPAddress = v
+	}
+	if v := os.Getenv("ASTERISK_TENANT_CONTEXTS"); v != "" {
+		c.AsteriskRealtime.TenantContexts = strings.EqualFold(v, "true") || v == "1"
+	}
 	if v := os.Getenv("ECHOPBX_DB_PORT"); v != "" {
 		p, err := strconv.Atoi(v)
 		if err != nil || p < 1 || p > 65535 {
@@ -279,6 +295,9 @@ func Load(path string) (*Config, error) {
 		// proxies SIP over the private Asterisk /ws endpoint in development.
 		c.AsteriskRealtime.PJSIPTransport = "transport-ws"
 	}
+	if c.AsteriskRealtime.SIPTransport == "" {
+		c.AsteriskRealtime.SIPTransport = "transport-udp"
+	}
 	if c.AsteriskRealtime.PJSIPContext == "" {
 		c.AsteriskRealtime.PJSIPContext = "echopbx-internal"
 	}
@@ -364,7 +383,7 @@ func Load(path string) (*Config, error) {
 	if rtDB.SSLMode != "disable" && rtDB.SSLMode != "require" && rtDB.SSLMode != "verify-ca" && rtDB.SSLMode != "verify-full" {
 		return nil, fmt.Errorf("invalid ASTERISK_RT_DB_SSLMODE")
 	}
-	if !validPJSIPName(c.AsteriskRealtime.PJSIPTransport) || !validPJSIPName(c.AsteriskRealtime.PJSIPContext) || !strings.HasPrefix(c.AsteriskRealtime.PJSIPContext, "echopbx-") {
+	if !validPJSIPName(c.AsteriskRealtime.PJSIPTransport) || !validPJSIPName(c.AsteriskRealtime.SIPTransport) || !validPJSIPName(c.AsteriskRealtime.PJSIPContext) || !strings.HasPrefix(c.AsteriskRealtime.PJSIPContext, "echopbx-") {
 		return nil, fmt.Errorf("Asterisk Realtime PJSIP transport must be a valid object name and context must start with echopbx-")
 	}
 	if rtDBConfigured && c.Database.Host != "" && rtDB.Host == c.Database.Host && rtDB.Port == c.Database.Port && rtDB.Name == c.Database.Name {

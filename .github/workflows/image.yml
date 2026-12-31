@@ -3,6 +3,7 @@ name: image
 on:
   push:
     branches: [main]
+    tags: ['v*']
   workflow_dispatch:
 
 permissions:
@@ -37,6 +38,7 @@ jobs:
           tags: |
             type=raw,value=latest,enable={{is_default_branch}}
             type=sha,format=long
+            type=semver,pattern={{version}}
 
       - name: Build and push
         uses: docker/build-push-action@v7

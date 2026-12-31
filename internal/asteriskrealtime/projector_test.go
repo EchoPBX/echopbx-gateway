@@ -11,6 +11,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+
+	"github.com/EchoPBX/echopbx-gateway/internal/dialplan"
 )
 
 type fakeState struct {
@@ -366,3 +368,202 @@ func TestReplaceDialplanWritesOnlySupportedApplications(t *testing.T) {
 		t.Fatalf("publish queries=%s commits=%d", joined, state.commits)
 	}
 }
+
+func lineDestination() []dialplan.Application {
+	return []dialplan.Application{
+		{Priority: 1, App: "Answer"},
+		{Priority: 2, App: "Dial", AppData: "PJSIP/echopbx_2001&PJSIP/echopbx_2001_sip,20"},
+		{Priority: 3, App: "Hangup"},
+	}
+}
+
+func TestProvisionLineEndpoint(t *testing.T) {
+	state := &fakeState{}
+	p := newTestProjector(t, state)
+	err := p.ProvisionEndpoint(context.Background(), Endpoint{
+		ID: "echopbx_8000000001", Extension: "8000000001", Username: "8000000001", Password: "0123456789abcdef0123456789abcdef",
+		Transport: "transport-udp", Context: "echopbx-t001-inbound", Line: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if state.commits != 1 || state.rollbacks != 0 {
+		t.Fatalf("line tx commits=%d rollbacks=%d", state.commits, state.rollbacks)
+	}
+	joined := strings.Join(state.queries, "\n")
+	for _, want := range []string{
+		"INSERT INTO ps_aors", "INSERT INTO ps_auths", "INSERT INTO ps_endpoints",
+		"'userpass'", "'username'", "'rfc4733'", "'alaw,ulaw'",
+		"rtp_symmetric", "force_rport", "rewrite_contact", "identify_by", "allow_transfer", "allow_subscribe", "trust_id_inbound", "dtmf_mode",
+	} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("line projection did not include %q", want)
+		}
+	}
+	if strings.Contains(joined, "FROM extensions") || strings.Contains(joined, "INSERT INTO extensions") || strings.Contains(joined, "DELETE FROM extensions") {
+		t.Fatal("a line endpoint must never write a route")
+	}
+	var endpointQuery string
+	for _, query := range state.queries {
+		if strings.Contains(query, "INSERT INTO ps_endpoints") {
+			endpointQuery = query
+		}
+	}
+	for _, want := range []string{"'no', 'no', 'no', $4", "'yes', 'yes', 'yes', 'username', 'no', 'no', 'yes', 'rfc4733'"} {
+		if !strings.Contains(endpointQuery, want) {
+			t.Errorf("line endpoint values %q missing from %q", want, endpointQuery)
+		}
+	}
+	found := false
+	for _, args := range state.args {
+		if len(args) == 4 && args[1].Value == "transport-udp" && args[2].Value == "echopbx-t001-inbound" && args[3].Value == "ECHOPBX_MANAGED=yes" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("line endpoint was not written with the transport and its inbound context")
+	}
+}
+
+func TestProvisionLineEndpointUpdatesItsOwnManagedObjects(t *testing.T) {
+	marker := "ECHOPBX_MANAGED=yes"
+	state := &fakeState{marker: &marker}
+	p := newTestProjector(t, state)
+	err := p.ProvisionEndpoint(context.Background(), Endpoint{
+		ID: "echopbx_8000000001", Extension: "8000000001", Username: "8000000001", Password: "0123456789abcdef0123456789abcdef",
+		Transport: "transport-udp", Context: "echopbx-t001-inbound", Line: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(strings.Join(state.queries, "\n"), "identify_by=EXCLUDED.identify_by") {
+		t.Fatal("managed line update does not refresh its endpoint options")
+	}
+}
+
+func TestReplaceGeneratedWritesAndRemoves(t *testing.T) {
+	inbound, err := dialplan.InboundApps(lineA, lineDestination())
+	if err != nil {
+		t.Fatal(err)
+	}
+	outbound, err := dialplan.OutboundApps([]string{lineA}, []string{"echopbx_2001"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, context, extension string
+		apps                     []dialplan.Application
+	}{
+		{"inbound", "echopbx-t001-inbound", lineA, inbound},
+		{"outbound", "echopbx-internal", dialplan.OutboundExtension, outbound},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			state := &fakeState{}
+			p := newTestProjector(t, state)
+			if err := p.ReplaceGenerated(context.Background(), tc.context, tc.extension, tc.apps); err != nil {
+				t.Fatal(err)
+			}
+			if state.commits != 1 {
+				t.Fatalf("commits=%d", state.commits)
+			}
+			inserts := 0
+			for _, query := range state.queries {
+				if strings.Contains(query, "INSERT INTO extensions") {
+					inserts++
+				}
+			}
+			if inserts != len(tc.apps) {
+				t.Fatalf("inserted %d rows; want %d", inserts, len(tc.apps))
+			}
+			removal := newTestProjector(t, &fakeState{dialplanRows: []fakeDialplanRoute{{priority: 1, app: "Set", appData: "GROUP(echopbx-line)=" + lineA}}})
+			if err := removal.ReplaceGenerated(context.Background(), tc.context, tc.extension, nil); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestReplaceGeneratedRemovesOnlyItsOwnRows(t *testing.T) {
+	state := &fakeState{dialplanRows: []fakeDialplanRoute{{priority: 1, app: "Set", appData: "GROUP(echopbx-line)=" + lineA}, {priority: 2, app: "Hangup"}}}
+	p := newTestProjector(t, state)
+	if err := p.ReplaceGenerated(context.Background(), "echopbx-t001-inbound", lineA, nil); err != nil {
+		t.Fatal(err)
+	}
+	joined := strings.Join(state.queries, "\n")
+	if !strings.Contains(joined, "DELETE FROM extensions") || strings.Contains(joined, "INSERT INTO extensions") || state.commits != 1 {
+		t.Fatalf("removal queries=%s commits=%d", joined, state.commits)
+	}
+}
+
+func TestReplaceGeneratedKeepsForeignRows(t *testing.T) {
+	foreign := []fakeDialplanRoute{{priority: 1, app: "Dial", appData: "PJSIP/customer-owned"}}
+	inbound, err := dialplan.InboundApps(lineA, lineDestination())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	state := &fakeState{dialplanRows: foreign}
+	p := newTestProjector(t, state)
+	err = p.ReplaceGenerated(context.Background(), "echopbx-t001-inbound", lineA, inbound)
+	if err == nil || !strings.Contains(err.Error(), "already owned") {
+		t.Fatalf("foreign write error=%v", err)
+	}
+	if state.commits != 0 || state.rollbacks != 1 {
+		t.Fatalf("foreign write commits=%d rollbacks=%d; want 0 and 1", state.commits, state.rollbacks)
+	}
+	for _, query := range state.queries {
+		if strings.Contains(query, "DELETE FROM extensions") || strings.Contains(query, "INSERT INTO extensions") {
+			t.Fatalf("foreign row was modified: %q", query)
+		}
+	}
+
+	state = &fakeState{dialplanRows: foreign}
+	p = newTestProjector(t, state)
+	if err := p.ReplaceGenerated(context.Background(), "echopbx-t001-inbound", lineA, nil); err != nil {
+		t.Fatalf("removal of a foreign route should be a no-op, got %v", err)
+	}
+	for _, query := range state.queries {
+		if strings.Contains(query, "DELETE FROM extensions") {
+			t.Fatalf("removal deleted a foreign route: %q", query)
+		}
+	}
+}
+
+func TestReplaceGeneratedRefusesOtherContextsAndForgedRows(t *testing.T) {
+	inbound, err := dialplan.InboundApps(lineA, lineDestination())
+	if err != nil {
+		t.Fatal(err)
+	}
+	outbound, err := dialplan.OutboundApps([]string{lineA}, []string{"echopbx_2001"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	forged := []dialplan.Application{{Priority: 1, App: "Set", AppData: "GROUP(echopbx-line)=" + lineA}, {Priority: 2, App: "Dial", AppData: "PJSIP/8000000002,30,i"}, {Priority: 3, App: "Hangup"}}
+	cases := []struct {
+		name, context, extension string
+		apps                     []dialplan.Application
+	}{
+		{"inbound rows in the phone context", "echopbx-internal", lineA, inbound},
+		{"inbound rows for a non-line", "echopbx-t001-inbound", "2001", inbound},
+		{"outbound rows on a reserved pattern elsewhere", "echopbx-internal", "_9X.", outbound},
+		{"outbound rows in a non-echopbx context", "internal", dialplan.OutboundExtension, outbound},
+		{"hand-written rows dialling a trunk", "echopbx-t001-inbound", lineA, forged},
+		{"outbound rows for a different line", "echopbx-internal", dialplan.OutboundExtension, []dialplan.Application{{Priority: 1, App: "Set", AppData: "ECHOPBX_N=${FILTER(0-9,${EXTEN:1})}"}, {Priority: 2, App: "Dial", AppData: "PJSIP/x@8000000002,60,i"}}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			state := &fakeState{}
+			p := newTestProjector(t, state)
+			if err := p.ReplaceGenerated(context.Background(), tc.context, tc.extension, tc.apps); err == nil {
+				t.Fatal("expected refusal")
+			}
+			if len(state.queries) != 0 || state.commits != 0 {
+				t.Fatalf("refused write touched the database: queries=%v commits=%d", state.queries, state.commits)
+			}
+		})
+	}
+}
+
+const (
+	lineA = "8000000001"
+)

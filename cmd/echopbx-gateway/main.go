@@ -76,6 +76,17 @@ Config:  ` + cfgPath + `
 	if err != nil {
 		logger.Fatal("ari client", zap.Error(err))
 	}
+	srv.SetDialplanReloader(ariClient)
+	// Does nothing unless ASTERISK_TENANT_CONTEXTS is on. It runs aside so an
+	// unreachable Asterisk does not delay startup.
+	syncContexts := func() {
+		syncCtx, syncCancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer syncCancel()
+		if err := srv.SyncAsteriskContexts(syncCtx); err != nil {
+			logger.Warn("declare Asterisk contexts failed", zap.Error(err))
+		}
+	}
+	go syncContexts()
 	dbProbe := databaseprobe.New(*cfg)
 	srv.SetServiceStatus(func() any {
 		realtimeStatus := map[string]string{"state": "not_configured"}
@@ -98,6 +109,8 @@ Config:  ` + cfgPath + `
 	ctx, cancel := context.WithCancel(context.Background())
 	go ariClient.Run(ctx)
 	go dbProbe.Run(ctx)
+	// Aside, so that Asterisk Realtime being down neither delays nor fails startup.
+	go srv.ResyncLines(ctx, 5*time.Second)
 
 	// Hot reload con SIGHUP
 	reloader.OnSIGHUP(func() {
@@ -110,6 +123,7 @@ Config:  ` + cfgPath + `
 		srv.Reload(newCfg)
 		pluginMgr.Reload("/etc/echopbx/plugins.json")
 		cfg = newCfg
+		go syncContexts()
 		logger.Info("reloaded config and plugins")
 	})
 
