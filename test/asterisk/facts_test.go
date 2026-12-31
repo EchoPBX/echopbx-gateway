@@ -77,11 +77,11 @@ func TestSubscribedChannelReportsFromDialplan(t *testing.T) {
 	from := ev.mark()
 	l.continueTo(t, caller, "block", "echopbx_2002")
 	l.pbx.call(t, "POST", "/applications/"+app+"/subscription", url.Values{"eventSource": {"channel:" + caller.ID}}, nil)
-	ev.wait(t, from, "the caller to leave the application", about("StasisEnd", caller.ID))
+	_, left := ev.waitAt(t, from, "the caller to leave the application", about("StasisEnd", caller.ID))
 	// "Talking" is the Dial event, not ChannelEnteredBridge: the bridge Dial()
 	// makes is not reported to a channel subscriber. Bridge events would need
 	// eventSource=bridge:, which means every bridge on the PBX.
-	ev.wait(t, from, "Dial with dialstatus ANSWER", func(e event) bool {
+	ev.wait(t, left, "Dial with dialstatus ANSWER", func(e event) bool {
 		return e.Type == "Dial" && e.Caller.ID == caller.ID && e.Dialstatus == "ANSWER"
 	})
 
@@ -201,9 +201,19 @@ func TestHoldingAPlaybackResumesMusic(t *testing.T) {
 	if n := sent(); n > 5 {
 		t.Fatalf("music stopped: %d packets in a second, want silence", n)
 	}
+	// PlaybackFinished is also sent for a sound that could not be played, so the
+	// audio and the final state are both checked. The sound lasts over 5 s.
 	from := ev.mark()
-	l.pbx.call(t, "POST", path+"/play/announcement", url.Values{"media": {"sound:queue-thankyou"}}, nil)
-	ev.wait(t, from, "PlaybackFinished", func(e event) bool { return e.Type == "PlaybackFinished" && e.Playback.ID == "announcement" })
+	l.pbx.call(t, "POST", path+"/play/announcement", url.Values{"media": {"sound:demo-thanks"}}, nil)
+	announcement := func(kind string) func(event) bool {
+		return func(e event) bool { return e.Type == kind && e.Playback.ID == "announcement" }
+	}
+	ev.wait(t, from, "PlaybackStarted", announcement("PlaybackStarted"))
+	audible("announcement")
+	done := ev.wait(t, from, "PlaybackFinished", announcement("PlaybackFinished"))
+	if done.Playback.State != "done" {
+		t.Fatalf("the announcement finished as %q, want done", done.Playback.State)
+	}
 
 	l.pbx.call(t, "POST", path+"/moh", nil, nil)
 	audible("music after the announcement")

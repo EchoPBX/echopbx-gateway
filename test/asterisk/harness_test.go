@@ -57,7 +57,8 @@ type event struct {
 		State string `json:"state"`
 	} `json:"device_state"`
 	Playback struct {
-		ID string `json:"id"`
+		ID    string `json:"id"`
+		State string `json:"state"` // of PlaybackFinished: "done" or "failed"
 	} `json:"playback"`
 }
 
@@ -120,6 +121,7 @@ type events struct {
 	conn *websocket.Conn
 	mu   sync.Mutex
 	log  []event
+	err  error // why reading stopped
 }
 
 // listen registers the application; calls can reach Stasis() once it returns.
@@ -137,6 +139,9 @@ func listen(t *testing.T, a ari) *events {
 		for {
 			var ev event
 			if err := conn.ReadJSON(&ev); err != nil {
+				e.mu.Lock()
+				e.err = err
+				e.mu.Unlock()
 				return
 			}
 			e.mu.Lock()
@@ -159,19 +164,36 @@ func (e *events) mark() int {
 
 func (e *events) wait(t *testing.T, from int, what string, match func(event) bool) event {
 	t.Helper()
-	var found event
-	eventually(t, what, func() bool {
+	ev, _ := e.waitAt(t, from, what, match)
+	return ev
+}
+
+// waitAt is wait that also returns the position after the event it found, to
+// wait for something that has to come later.
+func (e *events) waitAt(t *testing.T, from int, what string, match func(event) bool) (event, int) {
+	t.Helper()
+	deadline := time.Now().Add(patience)
+	for {
 		e.mu.Lock()
-		defer e.mu.Unlock()
-		for _, ev := range e.log[from:] {
-			if match(ev) {
-				found = ev
-				return true
+		for i := from; i < len(e.log); i++ {
+			if match(e.log[i]) {
+				ev := e.log[i]
+				e.mu.Unlock()
+				return ev, i + 1
 			}
 		}
-		return false
-	})
-	return found
+		if time.Now().After(deadline) {
+			var seen []string
+			for _, ev := range e.log[from:] {
+				seen = append(seen, ev.Type)
+			}
+			err := e.err
+			e.mu.Unlock()
+			t.Fatalf("timed out waiting for %s; event connection error: %v; events since the mark: %v", what, err, seen)
+		}
+		e.mu.Unlock()
+		time.Sleep(50 * time.Millisecond)
+	}
 }
 
 func stasisStart(arg string) func(event) bool {
@@ -182,9 +204,12 @@ func about(kind, channelID string) func(event) bool {
 	return func(ev event) bool { return ev.Type == kind && ev.Channel.ID == channelID }
 }
 
+// patience is how long any wait lasts before the test fails.
+const patience = 15 * time.Second
+
 func eventually(t *testing.T, what string, ok func() bool) {
 	t.Helper()
-	deadline := time.Now().Add(15 * time.Second)
+	deadline := time.Now().Add(patience)
 	for !ok() {
 		if time.Now().After(deadline) {
 			t.Fatalf("timed out waiting for %s", what)
@@ -246,7 +271,8 @@ type lab struct {
 	pbxAMI, phoneAMI string
 }
 
-// newLab starts from no calls on either side, and leaves it that way.
+// newLab starts from no calls on either side and no device subscriptions, and
+// leaves no calls behind.
 func newLab(t *testing.T) *lab {
 	t.Helper()
 	l := &lab{
@@ -256,8 +282,41 @@ func newLab(t *testing.T) *lab {
 		phoneAMI: env(t, "ECHOPBX_TEST_PHONE_AMI_ADDR"),
 	}
 	l.hangupAll(t)
+	l.unsubscribeDevices(t)
 	t.Cleanup(func() { l.hangupAll(t) })
 	return l
+}
+
+// unsubscribeDevices drops the device state subscriptions an earlier test left:
+// they belong to the application and outlive its connection. Channel
+// subscriptions end with their channels.
+func (l *lab) unsubscribeDevices(t *testing.T) {
+	t.Helper()
+	req, err := http.NewRequest("GET", l.pbx.base+"/ari/applications/"+app, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.SetBasicAuth(secret, secret)
+	res, err := (&http.Client{Timeout: 10 * time.Second}).Do(req)
+	if err != nil {
+		t.Fatalf("GET application: %v", err)
+	}
+	defer res.Body.Close()
+	if res.StatusCode == http.StatusNotFound {
+		return // nothing has connected yet
+	}
+	var out struct {
+		DeviceNames []string `json:"device_names"`
+	}
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("GET application: HTTP %d", res.StatusCode)
+	}
+	if err := json.NewDecoder(res.Body).Decode(&out); err != nil {
+		t.Fatalf("GET application: %v", err)
+	}
+	for _, name := range out.DeviceNames {
+		l.pbx.call(t, "DELETE", "/applications/"+app+"/subscription", url.Values{"eventSource": {"deviceState:" + name}}, nil)
+	}
 }
 
 func (l *lab) hangupAll(t *testing.T) {

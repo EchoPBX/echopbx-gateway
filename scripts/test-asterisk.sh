@@ -10,7 +10,10 @@ compose="$(dirname "$0")/../test/asterisk/compose.yaml"
 # Recreated every time: configuration is read at start, and no calls or
 # registrations from an earlier run survive.
 if ! docker compose -f "$compose" up -d --build --force-recreate --wait >&2; then
-	docker compose -f "$compose" logs --tail 40 >&2
+	docker compose -f "$compose" logs --tail 40 >&2 || true
+	# For eval: without this "eval ... && go test" carries on, every test skips
+	# for lack of the variables, and the run reports ok.
+	echo false
 	exit 1
 fi
 
