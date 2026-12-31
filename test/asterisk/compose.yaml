@@ -1,0 +1,43 @@
+# Disposable Asterisk for tests: "pbx" is the system under test, "phone" is a
+# second Asterisk that plays every phone and caller. Start with
+# scripts/test-asterisk.sh. Every secret is "devonly"; nothing leaves 127.0.0.1.
+name: echopbx-test-asterisk
+
+x-asterisk: &asterisk
+  build: .
+  image: echopbx-test-asterisk:24.0.0
+
+services:
+  pbx:
+    <<: *asterisk
+    ports:
+      - "127.0.0.1:58088:8088" # ARI
+      - "127.0.0.1:55038:5038" # AMI
+    volumes:
+      - ./pbx:/etc/asterisk:ro
+    healthcheck:
+      test: ["CMD-SHELL", "asterisk -rx 'core waitfullybooted' | grep -q 'fully booted'"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+
+  phone:
+    <<: *asterisk
+    ports:
+      - "127.0.0.1:58089:8088" # ARI: place and hang up calls
+      - "127.0.0.1:55039:5038" # AMI: register and unregister
+    volumes:
+      - ./phone:/etc/asterisk:ro
+    depends_on:
+      pbx:
+        condition: service_healthy
+    healthcheck:
+      # Healthy once every registration in pjsip.conf is registered.
+      test:
+        - CMD-SHELL
+        - >-
+          test "$$(asterisk -rx 'pjsip show registrations' | grep -c ' Registered ')"
+          -eq "$$(grep -c '^type=registration' /etc/asterisk/pjsip.conf)"
+      interval: 2s
+      timeout: 5s
+      retries: 30
