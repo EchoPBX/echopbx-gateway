@@ -37,9 +37,9 @@ type fakePBX struct {
 	peers    map[string]string
 	n        int
 
-	ringErr, connectErr, pullErr, channelsErr, peerErr, continueErr, deviceErr, musicErr error
-	peerErrFor                                                                           map[string]error
-	continueFails                                                                        int // this many Continue calls fail first
+	ringErr, connectErr, pullErr, channelsErr, peerErr, continueErr, deviceErr, musicErr, hangupErr error
+	peerErrFor                                                                                      map[string]error
+	continueFails                                                                                   int // this many Continue calls fail first
 }
 
 func (f *fakePBX) add(format string, args ...any) {
@@ -109,11 +109,13 @@ func (f *fakePBX) Play(_ context.Context, ch, sound string) error {
 	return nil
 }
 func (f *fakePBX) Hangup(_ context.Context, ch string) error {
-	f.do(func() {
-		f.add("hangup %s", ch)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.add("hangup %s", ch)
+	if f.hangupErr == nil {
 		delete(f.channels, ch)
-	})
-	return nil
+	}
+	return f.hangupErr
 }
 func (f *fakePBX) Channels(context.Context) ([]Channel, error) {
 	f.mu.Lock()
@@ -158,7 +160,9 @@ type fakeStore struct {
 	open    []Turn // returned by OpenTurns
 
 	saveErr, stateErr, queuesErr error
-	states                       []TurnState // of every save
+	openErr                      error
+	membersErr                   map[string]error // by queue
+	states                       []TurnState      // of every save
 }
 
 func (s *fakeStore) do(fn func()) { s.mu.Lock(); defer s.mu.Unlock(); fn() }
@@ -170,7 +174,7 @@ func (s *fakeStore) AllQueues(context.Context) ([]Config, error) {
 func (s *fakeStore) QueueMembers(_ context.Context, q string) ([]Member, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return slices.Clone(s.members[q]), nil
+	return slices.Clone(s.members[q]), s.membersErr[q]
 }
 func (s *fakeStore) SetMemberState(_ context.Context, q, ext string, joined, paused bool, missed int) error {
 	s.mu.Lock()
@@ -200,7 +204,7 @@ func (s *fakeStore) SaveTurn(_ context.Context, t Turn) error {
 func (s *fakeStore) OpenTurns(context.Context) ([]Turn, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return slices.Clone(s.open), nil
+	return slices.Clone(s.open), s.openErr
 }
 
 type entry struct {
@@ -1459,4 +1463,82 @@ func TestAWaitingCallerIsNotKeptForAPhoneThatCannotBeRead(t *testing.T) {
 	h.pbx.do(func() { h.pbx.deviceErr = errors.New("ari hiccup") })
 	h.restart()
 	h.wantTurn("c1", TurnEnded, OutcomeNobody)
+}
+
+func TestWaitingCallersAreServedAndTimedWhileARestoreIsPending(t *testing.T) {
+	for name, fail := range map[string]func(*harness){
+		"queues":   func(h *harness) { h.store.do(func() { h.store.queuesErr = errors.New("db down") }) },
+		"turns":    func(h *harness) { h.store.do(func() { h.store.openErr = errors.New("db down") }) },
+		"channels": func(h *harness) { h.pbx.do(func() { h.pbx.channelsErr = errors.New("ari down") }) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newHarness(t, after(60), member("2001"))
+			h.device("ep2001", DeviceInUse)
+			h.enter("c1")
+			fail(h)
+			h.post(Connected{})
+			h.device("ep2001", DeviceNotInUse)
+			h.want("ring ep2001", 1)
+			h.tick(60 * time.Second)
+			h.want("continue c1 c/a60", 1)
+		})
+	}
+}
+
+func TestOneQueuesUnreadableMembersDoNotHoldUpTheOthers(t *testing.T) {
+	h := newHarness(t, func(h *harness) {
+		q2 := h.store.queues[0]
+		q2.ID, q2.Key = "q2", 8
+		h.store.queues = append(h.store.queues, q2)
+		h.store.members["q2"] = []Member{member("2002")}
+		h.pbx.devices["ep2002"] = DeviceNotInUse
+		h.routes.entries[4] = entry{"q2", "f2", "n2", 5}
+	}, member("2001"))
+	h.enter("c1")
+	h.arg(channelFor("c2"), "queue", "4", "s")
+	h.store.do(func() { h.store.membersErr = map[string]error{"q2": errors.New("bad row")} })
+	h.restart()
+	h.want("ring ep2001", 1)
+	h.want("ring ep2002", 0)
+	h.wantTurn("c2", TurnWaiting, "")
+	h.pbx.do(func() { delete(h.pbx.channels, "c2") })
+	h.tick(10 * time.Second)
+	h.wantTurn("c2", TurnEnded, OutcomeAbandoned) // the restore has finished
+	h.arg(channelFor("c3"), "queue", "3", "s")
+	if err := h.e.SetMember(context.Background(), "q1", "2001", false, false); err != nil {
+		t.Fatal(err)
+	}
+	h.wantTurn("c1", TurnEnded, OutcomeNobody)
+}
+
+func TestUnreadMembersAreReadAgain(t *testing.T) {
+	h := newHarness(t, nil, member("2001"))
+	h.enter("c1")
+	h.store.do(func() { h.store.membersErr = map[string]error{"q1": errors.New("bad row")} })
+	h.restart()
+	h.want("ring ep2001", 0)
+	h.store.do(func() { h.store.membersErr = nil })
+	h.tick(time.Second)
+	h.want("ring ep2001", 1)
+}
+
+// The connect may have happened although it failed, and the member's leg could
+// not be hung up either.
+func TestACallerWhoMayBeTalkingIsHeldBackUntilMatched(t *testing.T) {
+	h := newHarness(t, after(60), member("2001"), member("2002"))
+	h.enter("c1")
+	h.pbx.do(func() {
+		h.pbx.connectErr = context.DeadlineExceeded
+		h.pbx.hangupErr = context.DeadlineExceeded
+		h.pbx.channelsErr = errors.New("ari down")
+	})
+	l := h.answer("ep2001")
+	h.pbx.do(func() { h.pbx.peers["c1"] = l.channel })
+	h.clearLog()
+	h.tick(60 * time.Second)
+	h.want("ring", 0)
+	h.want("continue", 0)
+	h.pbx.do(func() { h.pbx.channelsErr = nil })
+	h.tick(time.Second)
+	h.wantTurn("c1", TurnConnected, "")
 }

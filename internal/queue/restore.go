@@ -1,6 +1,7 @@
 package queue
 
 import (
+	"context"
 	"errors"
 	"strconv"
 	"time"
@@ -15,6 +16,13 @@ const sweepEvery = 10 * time.Second
 // reload reads queues, members and device states. What cannot be read is kept
 // as it was.
 func (e *Engine) reload() error {
+	if err := e.readQueues(); err != nil {
+		return err
+	}
+	return e.readMembers()
+}
+
+func (e *Engine) readQueues() error {
 	ctx, cancel := e.callContext()
 	queues, err := e.store.AllQueues(ctx)
 	cancel()
@@ -31,8 +39,17 @@ func (e *Engine) reload() error {
 			delete(e.members, queueID)
 		}
 	}
+	for queueID := range e.unloaded {
+		if _, ok := e.queues[queueID]; !ok {
+			delete(e.unloaded, queueID)
+		}
+	}
+	return nil
+}
+
+func (e *Engine) readMembers() error {
 	var failed []error
-	for _, q := range queues {
+	for _, q := range e.queues {
 		if err := e.loadMembers(q.ID); err != nil {
 			failed = append(failed, err)
 		}
@@ -54,8 +71,10 @@ func (e *Engine) loadMembers(queueID string) error {
 	defer cancel()
 	members, err := e.store.QueueMembers(ctx, queueID)
 	if err != nil {
+		e.unloaded[queueID] = true // read again on the next tick
 		return err
 	}
+	delete(e.unloaded, queueID)
 	for i := range members {
 		m := &members[i]
 		if !e.dirtyMembers[memberKey{queueID, m.ExtensionID}] {
@@ -67,6 +86,18 @@ func (e *Engine) loadMembers(queueID string) error {
 	}
 	e.members[queueID] = members
 	return nil
+}
+
+func (e *Engine) loadUnloaded() {
+	for queueID := range e.unloaded {
+		err := e.loadMembers(queueID)
+		if errors.Is(err, context.DeadlineExceeded) {
+			return
+		}
+		if err == nil {
+			e.refreshDevices(queueID)
+		}
+	}
 }
 
 func (e *Engine) refreshDevices(queueID string) {
@@ -122,19 +153,23 @@ func (e *Engine) queueByKey(tenant int, key string) (Config, bool) {
 func (e *Engine) reconnected() {
 	e.cancelLegs(func(*leg) bool { return true })
 	for _, c := range e.turns {
-		c.check = true
+		c.check = true // what is in memory is still served meanwhile
 	}
 	e.pending = true
 	e.restore()
 }
 
-// restore decides nothing until both the database and Asterisk have answered;
+// restore matches nothing until both the database and Asterisk have answered;
 // it is retried on every tick until they have. A turn that then cannot be
 // matched is left alone and retried by itself.
 func (e *Engine) restore() {
-	if err := e.reload(); err != nil {
+	if err := e.readQueues(); err != nil {
 		e.log.Error("restore queues", zap.Error(err))
 		return
+	}
+	// One queue's members must not hold up the others.
+	if err := e.readMembers(); err != nil {
+		e.log.Error("restore queue members", zap.Error(err))
 	}
 	ctx, cancel := e.callContext()
 	open, err := e.store.OpenTurns(ctx)
@@ -152,7 +187,7 @@ func (e *Engine) restore() {
 		if _, known := e.turns[t.ID]; known || e.unsaved[t.ID].State == TurnEnded || t.State == TurnEnded {
 			continue
 		}
-		c := &call{Turn: t, check: true}
+		c := &call{Turn: t, check: true, unsure: true} // read, not yet seen
 		if e.turnOf(t.ChannelID) != nil {
 			c.State, c.Outcome = TurnEnded, OutcomeLost
 			_ = e.save(c)
@@ -195,7 +230,7 @@ func (e *Engine) match(channels map[string]Channel) {
 			e.log.Error("match turn", zap.String("turn", c.ID), zap.Error(err))
 			continue
 		}
-		c.check = false
+		c.check, c.unsure = false, false
 	}
 }
 
