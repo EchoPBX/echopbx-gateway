@@ -37,7 +37,9 @@ type fakePBX struct {
 	peers    map[string]string
 	n        int
 
-	ringErr, connectErr, pullErr, channelsErr, peerErr, continueErr, deviceErr error
+	ringErr, connectErr, pullErr, channelsErr, peerErr, continueErr, deviceErr, musicErr error
+	peerErrFor                                                                           map[string]error
+	continueFails                                                                        int // this many Continue calls fail first
 }
 
 func (f *fakePBX) add(format string, args ...any) {
@@ -46,8 +48,10 @@ func (f *fakePBX) add(format string, args ...any) {
 func (f *fakePBX) do(fn func()) { f.mu.Lock(); defer f.mu.Unlock(); fn() }
 
 func (f *fakePBX) StartMusic(_ context.Context, ch, class string) error {
-	f.do(func() { f.add("music %s %s", ch, class) })
-	return nil
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.add("music %s %s", ch, class)
+	return f.musicErr
 }
 func (f *fakePBX) StopMusic(_ context.Context, ch string) error {
 	f.do(func() { f.add("stopmusic %s", ch) })
@@ -63,7 +67,7 @@ func (f *fakePBX) Ring(_ context.Context, attemptID, endpoint, callerID string, 
 	f.n++
 	id := fmt.Sprintf("leg%d", f.n)
 	f.legs = append(f.legs, ringLeg{attemptID, endpoint, id, callerID})
-	f.channels[id] = Channel{ID: id, Name: fmt.Sprintf("PJSIP/%s-%d", endpoint, f.n), Vars: map[string]string{"attempt": attemptID}}
+	f.channels[id] = Channel{ID: id, Name: fmt.Sprintf("PJSIP/%s-%d", endpoint, f.n), Vars: map[string]string{"attempt": attemptID}, InStasis: true}
 	return id, nil
 }
 func (f *fakePBX) Connect(_ context.Context, caller, member string) error {
@@ -80,6 +84,14 @@ func (f *fakePBX) Continue(_ context.Context, ch string, to Target, vars map[str
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.add("continue %s %s/%s %v", ch, to.Context, to.Exten, vars)
+	if f.continueFails > 0 {
+		f.continueFails--
+		return errors.New("continue failed")
+	}
+	if c, ok := f.channels[ch]; ok && f.continueErr == nil {
+		c.InStasis = false
+		f.channels[ch] = c
+	}
 	return f.continueErr
 }
 func (f *fakePBX) PullBack(_ context.Context, name string, to Target) error {
@@ -121,6 +133,9 @@ func (f *fakePBX) Peer(_ context.Context, ch string) (string, error) {
 	if f.peerErr != nil {
 		return "", f.peerErr
 	}
+	if err := f.peerErrFor[ch]; err != nil {
+		return "", err
+	}
 	return f.peers[ch], nil
 }
 func (f *fakePBX) DeviceState(_ context.Context, ep string) (DeviceState, error) {
@@ -143,6 +158,7 @@ type fakeStore struct {
 	open    []Turn // returned by OpenTurns
 
 	saveErr, stateErr, queuesErr error
+	states                       []TurnState // of every save
 }
 
 func (s *fakeStore) do(fn func()) { s.mu.Lock(); defer s.mu.Unlock(); fn() }
@@ -174,6 +190,7 @@ func (s *fakeStore) SetMemberState(_ context.Context, q, ext string, joined, pau
 func (s *fakeStore) SaveTurn(_ context.Context, t Turn) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.states = append(s.states, t.State)
 	if s.saveErr != nil {
 		return s.saveErr
 	}
@@ -196,6 +213,7 @@ type fakeRoutes struct {
 	entries map[int]entry // flowKey
 	exits   Exits
 	err     error
+	exitErr error // Exits only
 }
 
 func (r *fakeRoutes) Entry(_ context.Context, _, flowKey int, _ string) (string, string, string, int, error) {
@@ -210,7 +228,7 @@ func (r *fakeRoutes) Entry(_ context.Context, _, flowKey int, _ string) (string,
 func (r *fakeRoutes) Exits(context.Context, string, string) (Exits, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return r.exits, r.err
+	return r.exits, errors.Join(r.err, r.exitErr)
 }
 
 // --- harness ---
@@ -310,6 +328,7 @@ func channelFor(id string) Channel {
 }
 
 func (h *harness) arg(ch Channel, args ...string) {
+	ch.InStasis = true
 	h.pbx.do(func() { h.pbx.channels[ch.ID] = ch })
 	h.post(CallerEntered{Channel: ch, Args: args})
 }
@@ -802,7 +821,7 @@ func TestReconnectDoesNotForgetAnUnsavedEnding(t *testing.T) {
 		h.store.open = []Turn{h.onlyTurn()}
 		h.store.saveErr = errors.New("db down")
 	})
-	h.gone("c1")
+	h.post(ChannelGone{ID: "c1"}) // Asterisk may still list it
 	h.clearLog()
 	h.post(Connected{})
 	h.want("music c1", 0)
@@ -1188,14 +1207,256 @@ func TestAConnectedCallerWhoReturnsAloneKeepsTheTurn(t *testing.T) {
 	h.wantTurn("c1", TurnWaiting, "")
 }
 
-func TestAnUnreadDeviceStateNeverEjectsAWaitingCaller(t *testing.T) {
+// --- after the Task 4 review ---
+
+func (h *harness) memberDropped(l ringLeg) {
+	h.pbx.do(func() {
+		delete(h.pbx.channels, l.channel)
+		delete(h.pbx.peers, "c1")
+	})
+}
+
+func (h *harness) leftStasis(id string) {
+	h.pbx.do(func() {
+		ch := h.pbx.channels[id]
+		ch.InStasis = false
+		h.pbx.channels[id] = ch
+	})
+}
+
+func (h *harness) routeExits(err error) {
+	h.routes.mu.Lock()
+	defer h.routes.mu.Unlock()
+	h.routes.exitErr = err
+}
+
+func connectedCall(t *testing.T) (*harness, ringLeg) {
+	t.Helper()
+	h := newHarness(t, nil, member("2001"))
+	h.enter("c1")
+	return h, h.answer("ep2001")
+}
+
+func TestACallerLeftAloneByARestartIsHungUp(t *testing.T) {
+	h, l := connectedCall(t)
+	h.memberDropped(l)
+	h.restart() // the member is known only through Peer
+	h.want("hangup c1", 1)
+	h.wantTurn("c1", TurnEnded, OutcomeAnswered)
+}
+
+func TestACallerLeftAloneByAReconnectIsHungUp(t *testing.T) {
+	h, l := connectedCall(t)
+	h.memberDropped(l)
+	h.post(Connected{})
+	h.want("hangup c1", 1)
+	h.wantTurn("c1", TurnEnded, OutcomeAnswered)
+}
+
+func TestATransferredCallerSurvivesARestartAndAReconnect(t *testing.T) {
+	for name, again := range map[string]func(*harness){
+		"restart":   (*harness).restart,
+		"reconnect": func(h *harness) { h.post(Connected{}) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			h, l := connectedCall(t)
+			h.memberDropped(l)
+			h.leftStasis("c1")
+			again(h)
+			h.tick(time.Minute)
+			h.want("hangup c1", 0)
+			h.want("continue c1", 0)
+			h.wantTurn("c1", TurnEnded, OutcomeAnswered)
+		})
+	}
+}
+
+func TestExitsThatCouldNotBeReadAreReadAgain(t *testing.T) {
+	h := newHarness(t, after(60), member("2001"))
+	h.routeExits(errors.New("db down"))
+	h.enter("c1")
+	h.wantTurn("c1", TurnWaiting, "")
+	h.routeExits(nil)
+	h.tick(60 * time.Second)
+	h.want("continue c1 c/a60", 1)
+}
+
+func TestExitsUnreadAtRestartAreReadAgain(t *testing.T) {
+	h := newHarness(t, nil, member("2001"))
+	h.enter("c1")
+	h.routeExits(errors.New("db down"))
+	h.restart()
+	h.device("ep2001", DeviceUnavailable)
+	h.wantTurn("c1", TurnWaiting, "")
+	h.routeExits(nil)
+	h.tick(time.Second)
+	h.want("continue c1 c/nobody", 1)
+}
+
+func TestAMemberGivingUpAfterTheBranchTalkedDoesNotCutAReturningCaller(t *testing.T) {
+	h, l := branchAndAnswer(t, nil)
+	h.post(ChannelTalking{ID: "c1"})
+	h.gone(l.channel)
+	h.wantTurn("c1", TurnBranch, "")
+	h.want("ring ep2001", 1) // not while it may be talking
+	h.back("c1")             // the redirect landed
+	h.want("hangup c1", 0)
+	h.wantTurn("c1", TurnWaiting, "")
+}
+
+func TestATalkedCallerWhoNeverReturnsWasAnswered(t *testing.T) {
+	h, l := branchAndAnswer(t, nil)
+	h.post(ChannelTalking{ID: "c1"})
+	h.tick(2 * time.Second)
+	h.gone(l.channel)
+	h.tick(7 * time.Second)
+	h.wantTurn("c1", TurnBranch, "")
+	h.tick(time.Second)
+	h.wantTurn("c1", TurnEnded, OutcomeAnswered)
+	h.want("hangup c1", 0)
+}
+
+func TestABridgedCallerIsNotPulledBack(t *testing.T) {
+	h := newHarness(t, after(60), member("2001"))
+	h.enter("c1")
+	h.tick(60 * time.Second)
+	h.pbx.do(func() { h.pbx.peers["c1"] = "someone" }) // no Dial event yet
+	l := h.answer("ep2001")
+	h.want("pullback", 0)
+	h.want("hangup "+l.channel, 1)
+	h.wantTurn("c1", TurnEnded, OutcomeAnswered)
+}
+
+func TestNoPullBackWithoutKnowingWhetherTheCallerTalks(t *testing.T) {
+	h := newHarness(t, after(60), member("2001"))
+	h.enter("c1")
+	h.tick(60 * time.Second)
+	h.pbx.do(func() { h.pbx.peerErr = errors.New("ari down") })
+	l := h.answer("ep2001")
+	h.want("pullback", 0)
+	h.want("hangup "+l.channel, 1)
+	h.wantTurn("c1", TurnBranch, "")
+}
+
+func TestAnAnswerConnectsWithoutASaveInBetween(t *testing.T) {
+	h, _ := connectedCall(t)
+	h.store.mu.Lock()
+	defer h.store.mu.Unlock()
+	if slices.Contains(h.store.states, TurnConnecting) {
+		t.Fatalf("saved %v", h.store.states)
+	}
+}
+
+func TestARingTimeoutStopsTheRingLoop(t *testing.T) {
+	h := newHarness(t, func(h *harness) { h.pbx.ringErr = context.DeadlineExceeded },
+		member("2001", "epA", "epB"))
+	h.enter("c1")
+	h.want("ring", 1) // not once per phone
+}
+
+func TestFailedMusicIsStartedAgain(t *testing.T) {
+	h := newHarness(t, func(h *harness) { h.pbx.musicErr = errors.New("boom") }, member("2001"))
+	h.enter("c1")
+	h.pbx.do(func() { h.pbx.musicErr = nil })
+	h.tick(time.Second)
+	h.tick(time.Second)
+	h.want("music c1 default", 2)
+}
+
+func TestAFailedEventContinueIsTriedOnceMore(t *testing.T) {
+	h := newHarness(t, after(60), member("2001"))
+	h.enter("c1")
+	h.pbx.do(func() { h.pbx.continueFails = 1 })
+	h.tick(60 * time.Second)
+	h.want("continue c1 c/a60", 2)
+	h.wantTurn("c1", TurnBranch, "")
+}
+
+func TestAnEventThatKeepsFailingLeavesTheCallerOnMusic(t *testing.T) {
+	h := newHarness(t, after(60), member("2001"))
+	h.enter("c1")
+	h.pbx.do(func() { h.pbx.continueFails = 2 })
+	h.tick(60 * time.Second)
+	h.tick(time.Second)
+	h.want("continue c1 c/a60", 2)
+	h.want("music c1 default", 2)
+	h.wantTurn("c1", TurnWaiting, "")
+}
+
+func TestOneUnmatchableTurnDoesNotStopTheOthers(t *testing.T) {
+	h := newHarness(t, nil, member("2001"))
+	h.enter("c1")
+	h.clock.advance(time.Second)
+	h.enter("c2")
+	h.clock.advance(time.Second)
+	h.enter("c3")
+	h.pbx.do(func() { h.pbx.peerErrFor = map[string]error{"c1": errors.New("boom")} })
+	h.restart()
+	h.pbx.do(func() { delete(h.pbx.channels, "c3") })
+	h.tick(10 * time.Second)
+	h.wantTurn("c3", TurnEnded, OutcomeAbandoned) // the sweep still runs
+	if err := h.e.SetMember(context.Background(), "q1", "2001", false, false); err != nil {
+		t.Fatal(err)
+	}
+	h.wantTurn("c2", TurnEnded, OutcomeNobody)
+	h.wantTurn("c1", TurnWaiting, "") // not judged until it is matched
+	h.pbx.do(func() { h.pbx.peerErrFor = nil })
+	h.tick(time.Second)
+	h.wantTurn("c1", TurnEnded, OutcomeNobody)
+}
+
+func TestAReplacedCallHangsUpItsMember(t *testing.T) {
+	h, l := connectedCall(t)
+	h.enter("c1")
+	h.want("hangup "+l.channel, 1)
+}
+
+func TestACallerWithoutATurnIsSentBackToTheDialplan(t *testing.T) {
+	stray := func(id string) Channel {
+		ch := channelFor(id)
+		ch.InStasis = true
+		return ch
+	}
+	h := newHarness(t, func(h *harness) {
+		h.pbx.channels["lost"] = stray("lost")
+		h.pbx.channels["late"] = stray("late")
+		h.pbx.channels["talking"] = stray("talking")
+		h.pbx.peers["talking"] = "someone"
+		elsewhere := stray("elsewhere")
+		elsewhere.Context = "echopbx-t001-phones"
+		h.pbx.channels["elsewhere"] = elsewhere
+		h.pbx.channels["dialplan"] = channelFor("dialplan")
+	}, member("2001"))
+	h.want("continue", 0) // its StasisStart may still be on the way
+	h.enter("late")
+	h.tick(2 * time.Second)
+	h.want("continue lost / map[]", 1)
+	h.want("continue", 1)
+}
+
+func TestABridgedOrphanLegIsLeftAlone(t *testing.T) {
+	h := newHarness(t, func(h *harness) {
+		h.pbx.channels["old"] = Channel{ID: "old", Vars: map[string]string{"attempt": "a-old"}}
+		h.pbx.peers["old"] = "someone"
+	}, member("2001"))
+	h.want("hangup old", 0)
+}
+
+func TestADeviceThatCannotBeReadCountsAsUnavailable(t *testing.T) {
+	h := newHarness(t, func(h *harness) { h.pbx.deviceErr = errors.New("ari hiccup") }, member("2001"))
+	h.enter("c1")
+	h.wantTurn("c1", TurnEnded, OutcomeNobody)
+	h.pbx.do(func() { h.pbx.deviceErr = nil })
+	h.tick(time.Second)
+	if !h.e.Reachable("2001") {
+		t.Fatal("never read again")
+	}
+}
+
+func TestAWaitingCallerIsNotKeptForAPhoneThatCannotBeRead(t *testing.T) {
 	h := newHarness(t, nil, member("2001"))
 	h.enter("c1")
 	h.pbx.do(func() { h.pbx.deviceErr = errors.New("ari hiccup") })
 	h.restart()
-	h.wantTurn("c1", TurnWaiting, "")
-	h.want("continue", 0)
-	h.pbx.do(func() { h.pbx.deviceErr = nil })
-	h.tick(time.Second)
-	h.want("ring ep2001", 1)
+	h.wantTurn("c1", TurnEnded, OutcomeNobody)
 }

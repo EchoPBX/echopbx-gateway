@@ -77,15 +77,9 @@ func (e *Engine) refreshDevices(queueID string) {
 	}
 }
 
-func (e *Engine) readMissingDevices() {
-	for _, ms := range e.members {
-		for _, m := range ms {
-			for _, endpoint := range m.Endpoints {
-				if _, ok := e.devices[endpoint]; !ok {
-					e.readDevice(endpoint)
-				}
-			}
-		}
+func (e *Engine) readUnreadable() {
+	for endpoint := range e.unreadable {
+		e.readDevice(endpoint)
 	}
 }
 
@@ -95,9 +89,16 @@ func (e *Engine) readDevice(endpoint string) {
 	state, err := e.tel.DeviceState(ctx, endpoint)
 	if err != nil {
 		e.log.Warn("read device state", zap.String("endpoint", endpoint), zap.Error(err))
+		// Never read: unavailable, so that "nobody there" still works. A state
+		// read earlier stands.
+		if _, ok := e.devices[endpoint]; !ok {
+			e.devices[endpoint] = DeviceUnavailable
+			e.unreadable[endpoint] = true
+		}
 		return
 	}
 	e.devices[endpoint] = state
+	delete(e.unreadable, endpoint)
 }
 
 func (e *Engine) queueByKey(tenant int, key string) (Config, bool) {
@@ -128,7 +129,8 @@ func (e *Engine) reconnected() {
 }
 
 // restore decides nothing until both the database and Asterisk have answered;
-// it is retried on every tick until it has finished.
+// it is retried on every tick until they have. A turn that then cannot be
+// matched is left alone and retried by itself.
 func (e *Engine) restore() {
 	if err := e.reload(); err != nil {
 		e.log.Error("restore queues", zap.Error(err))
@@ -157,26 +159,44 @@ func (e *Engine) restore() {
 			continue
 		}
 		e.turns[c.ID] = c
-		e.refreshExits(c)
+		_ = e.refreshExits(c)
 	}
-	complete := true
+	e.pending = false
+	e.match(channels)
+	e.unpark(channels)
+	e.hangUpOrphans(channels)
+	e.findStrays(channels)
+}
+
+func (e *Engine) unmatched() bool {
+	for _, c := range e.turns {
+		if c.check {
+			return true
+		}
+	}
+	return false
+}
+
+func (e *Engine) rematch() {
+	channels, err := e.channels()
+	if err != nil {
+		e.log.Error("list channels", zap.Error(err))
+		return
+	}
+	e.match(channels)
+}
+
+func (e *Engine) match(channels map[string]Channel) {
 	for _, c := range e.ordered() {
 		if !c.check {
 			continue
 		}
 		if err := e.reconcile(c, channels); err != nil {
 			e.log.Error("match turn", zap.String("turn", c.ID), zap.Error(err))
-			complete = false
 			continue
 		}
 		c.check = false
 	}
-	if !complete {
-		return
-	}
-	e.pending = false
-	e.unpark(channels)
-	e.hangUpOrphans(channels)
 }
 
 func (e *Engine) channels() (map[string]Channel, error) {
@@ -200,16 +220,15 @@ func (e *Engine) peer(channel string) (string, error) {
 }
 
 func (e *Engine) reconcile(c *call, channels map[string]Channel) error {
-	if _, ok := channels[c.ChannelID]; !ok {
+	caller, ok := channels[c.ChannelID]
+	if !ok {
 		e.callerGone(c, OutcomeLost)
 		return nil
 	}
-	if c.State == TurnConnected && c.memberChannel != "" {
-		if _, ok := channels[c.memberChannel]; !ok {
-			// The caller may have been transferred while we were not listening.
-			e.memberGone(c, false)
+	if c.State == TurnConnected {
+		if _, ok := channels[c.memberChannel]; ok {
+			return nil
 		}
-		return nil
 	}
 	peer, err := e.peer(c.ChannelID)
 	if err != nil {
@@ -217,6 +236,12 @@ func (e *Engine) reconcile(c *call, channels map[string]Channel) error {
 	}
 	if member, ok := channels[peer]; ok && member.Vars["attempt"] != "" {
 		e.reattach(c, member)
+		return nil
+	}
+	if c.State == TurnConnected {
+		// The member is gone. A caller still in the application with nobody to
+		// talk to is hung up; any other was transferred.
+		e.memberGone(c, caller.InStasis && peer == "")
 		return nil
 	}
 	switch c.State {
@@ -246,7 +271,7 @@ func (e *Engine) reconcile(c *call, channels map[string]Channel) error {
 
 // reattach adopts a member found in the caller's bridge.
 func (e *Engine) reattach(c *call, member Channel) {
-	c.State, c.memberChannel, c.held = TurnConnected, member.ID, nil
+	c.State, c.memberChannel, c.held, c.talked = TurnConnected, member.ID, nil, false
 	if c.AnsweredBy == "" {
 		if m := e.memberByEndpoint(c.QueueID, endpointOf(member.Name)); m != nil {
 			c.AnsweredBy = m.ExtensionID
@@ -285,9 +310,55 @@ func (e *Engine) hangUpOrphans(channels map[string]Channel) {
 		}
 	}
 	for id, ch := range channels {
-		if ch.Vars["attempt"] != "" && !keep[id] {
+		if ch.Vars["attempt"] == "" || keep[id] {
+			continue
+		}
+		// A bridged leg is talking to someone.
+		if peer, err := e.peer(id); err == nil && peer == "" {
 			e.hangup(id)
 		}
+	}
+}
+
+// stray reports whether a channel is a caller waiting in the application with
+// no turn: its queue was deleted, or the turn was never saved.
+func (e *Engine) stray(ch Channel) bool {
+	_, flows := tenantOf(ch.Context)
+	return flows && ch.InStasis && ch.Vars["attempt"] == "" && !e.playing[ch.ID] && e.turnOf(ch.ID) == nil
+}
+
+// findStrays only notes them: a new caller's StasisStart may not have arrived.
+func (e *Engine) findStrays(channels map[string]Channel) {
+	e.strays, e.strayAt = map[string]bool{}, e.now()
+	for id, ch := range channels {
+		if e.stray(ch) {
+			e.strays[id] = true
+		}
+	}
+}
+
+// releaseStrays hands those still without a turn back to the dialplan, which
+// takes them to "queue unavailable".
+func (e *Engine) releaseStrays() {
+	if len(e.strays) == 0 || e.pending || e.now().Sub(e.strayAt) < strayWait {
+		return
+	}
+	channels, err := e.channels()
+	if err != nil {
+		e.log.Warn("list channels", zap.Error(err))
+		return
+	}
+	for id := range e.strays {
+		if ch, ok := channels[id]; ok && e.stray(ch) {
+			peer, err := e.peer(id)
+			if err != nil {
+				continue // ask again on the next tick
+			}
+			if peer == "" {
+				e.continueTo(id, Target{}, nil)
+			}
+		}
+		delete(e.strays, id)
 	}
 }
 
@@ -324,7 +395,7 @@ func (e *Engine) sweep() {
 		case c.State == TurnConnected && c.memberChannel != "" && !exists(c.memberChannel):
 			// Twice, so that a transfer's events have been heard first.
 			if c.memberMissing {
-				e.memberGone(c, !c.left)
+				e.memberGone(c, !c.left && channels[c.ChannelID].InStasis)
 			}
 			c.memberMissing = true
 		}

@@ -3,10 +3,12 @@ package queue
 import "context"
 
 // Channel is an Asterisk channel as the engine sees it. Vars["attempt"] is the
-// attempt ID on member ring legs returned by Telephony.Channels.
+// attempt ID on member ring legs returned by Telephony.Channels, which also
+// sets InStasis when the channel is running Stasis().
 type Channel struct {
 	ID, Name, Caller, Context string
 	Vars                      map[string]string
+	InStasis                  bool
 }
 
 // Target is a place in the dialplan. The zero Target passed to Continue means
@@ -37,7 +39,7 @@ type Telephony interface {
 	Hangup(ctx context.Context, channel string) error
 	// Channels lists every channel that exists.
 	Channels(ctx context.Context) ([]Channel, error)
-	// Peer is the other channel in the caller's bridge, "" if none.
+	// Peer is the other channel in this channel's bridge, "" if none.
 	Peer(ctx context.Context, callerChannelID string) (memberChannelID string, err error)
 	// DeviceState also subscribes to the endpoint's changes.
 	DeviceState(ctx context.Context, endpoint string) (DeviceState, error)

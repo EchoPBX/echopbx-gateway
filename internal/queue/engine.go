@@ -19,6 +19,7 @@ const (
 	callTimeout    = 5 * time.Second
 	pullbackWait   = 10 * time.Second
 	directPriority = 5
+	strayWait      = 2 * time.Second // for a StasisStart still on its way
 )
 
 var (
@@ -37,6 +38,7 @@ type call struct {
 	held   *leg // answered while the caller was in a branch
 	heldAt time.Time
 	talked bool // the branch connected the caller while being pulled back
+	silent bool // music could not be started
 
 	memberChannel string // connected
 	memberMissing bool   // not listed by the last sweep
@@ -93,6 +95,11 @@ type Engine struct {
 	loaded       bool              // queues have been read
 	pending      bool              // a restore has not finished
 	sweptAt      time.Time
+
+	unreadable map[string]bool // endpoints counted unavailable until read
+	playing    map[string]bool // channels hearing the answer to a phone code
+	strays     map[string]bool // callers without a turn, found by a restore
+	strayAt    time.Time
 }
 
 // NewEngine makes an engine; nothing happens until Run.
@@ -107,6 +114,7 @@ func NewEngine(t Telephony, s Store, r Routes, now func() time.Time) *Engine {
 		devices: map[string]DeviceState{}, turns: map[string]*call{}, legs: map[string]*leg{},
 		retryAfter: map[string]time.Time{}, lastRung: map[string]string{}, lastCall: map[string]time.Time{},
 		unsaved: map[string]Turn{}, dirtyMembers: map[memberKey]bool{}, parked: map[string]string{},
+		unreadable: map[string]bool{}, playing: map[string]bool{}, strays: map[string]bool{},
 	}
 }
 
@@ -213,6 +221,7 @@ func (e *Engine) handle(ev Event) {
 		e.answered(ev)
 	case DeviceChanged:
 		e.devices[ev.Endpoint] = ev.State
+		delete(e.unreadable, ev.Endpoint)
 	case Connected:
 		e.reconnected()
 	case Tick:
@@ -242,6 +251,7 @@ func tenantOf(context string) (int, bool) {
 
 func (e *Engine) entered(ev CallerEntered) {
 	ch, args := ev.Channel, ev.Args
+	delete(e.strays, ch.ID)
 	switch {
 	case len(args) == 3 && args[0] == "queue":
 		e.enterFlow(ch, args[1], args[2])
@@ -316,7 +326,7 @@ func (e *Engine) enter(ch Channel, tenant int, queueID, flowID, nodeID string, p
 		ID: newID(), TenantID: q.TenantID, QueueID: queueID, ChannelID: ch.ID, ChannelName: ch.Name,
 		Caller: ch.Caller, Priority: priority, ArrivedAt: e.now(), State: TurnWaiting, FlowID: flowID, NodeID: nodeID,
 	}}
-	e.refreshExits(c)
+	_ = e.refreshExits(c)
 	if !known {
 		e.sendExit(c, c.exits.Unavailable)
 		return
@@ -357,7 +367,11 @@ func (e *Engine) reject(c *call, outcome Outcome, to Target) {
 // replaced ends the turn of a channel that has entered somewhere else.
 func (e *Engine) replaced(c *call) {
 	if c.State == TurnConnected {
+		member := c.memberChannel
 		e.finish(c, OutcomeAnswered)
+		if member != "" {
+			e.hangup(member)
+		}
 		return
 	}
 	e.finish(c, OutcomeLeft)
@@ -381,7 +395,7 @@ func (e *Engine) back(ch Channel) {
 
 // returned handles a caller coming out of a branch.
 func (e *Engine) returned(c *call, ch Channel) {
-	c.left, c.noOffer, c.talked = false, false, false
+	c.left, c.noOffer, c.talked, c.check = false, false, false, false
 	c.ChannelName = ch.Name
 	if c.State == TurnConnected {
 		// Taken out of the bridge, by a redirect of ours that came late: put
@@ -403,7 +417,7 @@ func (e *Engine) returned(c *call, ch Channel) {
 		e.eject(c, OutcomeUnavailable)
 		return
 	}
-	e.refreshExits(c)
+	_ = e.refreshExits(c)
 	_ = e.save(c)
 	e.startMusic(c)
 }
@@ -420,7 +434,7 @@ func (e *Engine) leave(ch Channel) {
 func (e *Engine) talking(id string) {
 	c := e.turnOf(id)
 	switch {
-	case c == nil:
+	case c == nil || c.talked:
 	case c.State == TurnBranch:
 		e.finish(c, OutcomeAnswered)
 	case c.held != nil:
@@ -429,6 +443,8 @@ func (e *Engine) talking(id string) {
 }
 
 func (e *Engine) channelLeft(id string) {
+	delete(e.strays, id)
+	delete(e.playing, id)
 	if c := e.turnOf(id); c != nil {
 		switch c.State {
 		case TurnWaiting:
@@ -444,6 +460,8 @@ func (e *Engine) channelLeft(id string) {
 
 func (e *Engine) channelGone(id string) {
 	delete(e.parked, id)
+	delete(e.strays, id)
+	delete(e.playing, id)
 	for _, l := range e.legs {
 		if l.channel == id {
 			e.legEnded(l)
@@ -476,6 +494,9 @@ func (e *Engine) callerGone(c *call, outcome Outcome) {
 			e.hangup(member)
 		}
 		return
+	}
+	if c.talked {
+		outcome = OutcomeAnswered
 	}
 	e.finish(c, outcome)
 }
@@ -521,9 +542,9 @@ func (e *Engine) answered(ev MemberAnswered) {
 	e.pullBack(c, l)
 }
 
+// connect saves nothing first: the caller must not sit in silence waiting for
+// the database, and a restore finds the pair by their bridge.
 func (e *Engine) connect(c *call, l *leg) {
-	c.State = TurnConnecting
-	_ = e.save(c)
 	ctx, cancel := e.callContext()
 	err := e.tel.Connect(ctx, c.ChannelID, l.channel)
 	cancel()
@@ -541,12 +562,20 @@ func (e *Engine) connect(c *call, l *leg) {
 }
 
 func (e *Engine) pullBack(c *call, l *leg) {
-	e.refreshExits(c)
-	err := errors.New("the block has no way back")
-	if c.exits.Back != (Target{}) {
-		ctx, cancel := e.callContext()
-		err = e.tel.PullBack(ctx, c.ChannelName, c.exits.Back)
-		cancel()
+	peer, err := e.peer(c.ChannelID)
+	if err == nil && peer != "" {
+		// Talking already, though no Dial event has said so yet.
+		e.hangup(l.channel)
+		e.finish(c, OutcomeAnswered)
+		return
+	}
+	_ = e.refreshExits(c)
+	switch {
+	case err != nil: // cannot tell whether the caller is talking
+	case c.exits.Back == (Target{}):
+		err = errors.New("the block has no way back")
+	default:
+		err = e.redirect(c.ChannelName, c.exits.Back)
 	}
 	if err != nil {
 		e.log.Warn("pull the caller back", zap.Error(err))
@@ -558,15 +587,26 @@ func (e *Engine) pullBack(c *call, l *leg) {
 	_ = e.save(c)
 }
 
-// releaseHeld gives up on a member who was waiting for a pulled-back caller.
+func (e *Engine) redirect(channelName string, to Target) error {
+	ctx, cancel := e.callContext()
+	defer cancel()
+	return e.tel.PullBack(ctx, channelName, to)
+}
+
+// releaseHeld gives up on a member who was waiting for a pulled-back caller. A
+// caller who was reported talking keeps the turn too, until the time to come
+// back is over: the redirect may still have caught it.
 func (e *Engine) releaseHeld(c *call) {
 	c.held = nil
-	if c.talked {
-		e.finish(c, OutcomeAnswered)
-		return
-	}
 	c.State = TurnBranch
 	_ = e.save(c)
+	e.expireTalked(c)
+}
+
+func (e *Engine) expireTalked(c *call) {
+	if c.talked && c.held == nil && e.now().Sub(c.heldAt) >= pullbackWait {
+		e.finish(c, OutcomeAnswered)
+	}
 }
 
 // ---- members ----
@@ -691,6 +731,7 @@ func (e *Engine) phoneCode(ch Channel, action, queueKey string) {
 
 // playAndHangup runs off the engine's goroutine: Play lasts as long as the sound.
 func (e *Engine) playAndHangup(channel, sound string) {
+	e.playing[channel] = true
 	e.plays.Add(1)
 	go func(base context.Context) {
 		defer e.plays.Done()
@@ -775,11 +816,12 @@ func (e *Engine) dispatch() {
 	w := e.world()
 	w.Turns = slices.DeleteFunc(w.Turns, func(t Turn) bool {
 		c := e.turns[t.ID]
-		return c.left || c.noOffer
+		return c.left || c.noOffer || c.talked || c.check
 	})
 	for _, o := range Dispatch(w) {
 		c := e.turns[o.TurnID]
 		q := e.queues[c.QueueID]
+		hung := false
 		for _, extensionID := range o.ExtensionIDs {
 			m := e.member(q.ID, extensionID)
 			e.lastRung[q.ID] = extensionID
@@ -791,6 +833,9 @@ func (e *Engine) dispatch() {
 				cancel()
 				if err != nil {
 					e.log.Warn("ring", zap.String("endpoint", endpoint), zap.Error(err))
+					if hung = errors.Is(err, context.DeadlineExceeded); hung {
+						break
+					}
 					continue
 				}
 				e.legs[id] = &leg{id: id, turnID: c.ID, queueID: q.ID, extensionID: extensionID, channel: channel}
@@ -798,6 +843,9 @@ func (e *Engine) dispatch() {
 			}
 			if !rang {
 				e.retryAfter[extensionID] = e.now().Add(time.Duration(max(q.RetrySeconds, 1)) * time.Second)
+			}
+			if hung {
+				return // a hanging Asterisk: do not wait once per phone
 			}
 		}
 	}
@@ -857,7 +905,7 @@ func (e *Engine) finish(c *call, outcome Outcome) {
 
 // eject ends a turn and sends the caller to the exit for the outcome.
 func (e *Engine) eject(c *call, outcome Outcome) {
-	e.refreshExits(c)
+	_ = e.refreshExits(c)
 	to := c.exits.Unavailable
 	if outcome == OutcomeNobody {
 		to = c.exits.Nobody
@@ -881,19 +929,20 @@ func (e *Engine) sendExit(c *call, to Target) {
 	}
 }
 
-func (e *Engine) refreshExits(c *call) {
+func (e *Engine) refreshExits(c *call) error {
 	if c.FlowID == "" {
 		c.haveExits = true
-		return
+		return nil
 	}
 	ctx, cancel := e.callContext()
 	defer cancel()
 	exits, err := e.routes.Exits(ctx, c.FlowID, c.NodeID)
 	if err != nil {
 		e.log.Warn("read queue exits", zap.Error(err)) // keep what we have
-		return
+		return err
 	}
 	c.exits, c.haveExits = exits, true
+	return nil
 }
 
 func (e *Engine) save(c *call) error {
@@ -914,19 +963,37 @@ func (e *Engine) save(c *call) error {
 // ---- time and rules ----
 
 func (e *Engine) tick() {
-	if e.pending {
+	switch {
+	case e.pending:
 		e.restore()
+	case e.unmatched():
+		e.rematch()
 	}
 	e.retrySaves()
-	e.readMissingDevices()
+	e.readUnreadable()
+	e.readMissingExits()
 	for _, c := range e.ordered() {
 		if c.held != nil && e.now().Sub(c.heldAt) >= pullbackWait {
 			e.hangup(c.held.channel)
 			e.delay(c.held.extensionID, c.QueueID)
 			e.releaseHeld(c)
+			continue
+		}
+		e.expireTalked(c)
+		if c.silent && c.State == TurnWaiting && !c.left {
+			e.startMusic(c)
 		}
 	}
 	e.sweep()
+	e.releaseStrays()
+}
+
+func (e *Engine) readMissingExits() {
+	for _, c := range e.ordered() {
+		if !c.haveExits && errors.Is(e.refreshExits(c), context.DeadlineExceeded) {
+			return
+		}
+	}
 }
 
 func (e *Engine) retrySaves() {
@@ -985,6 +1052,9 @@ func (e *Engine) settle() {
 // caller in a branch is judged when it is back.
 func (e *Engine) judge() {
 	for _, c := range e.ordered() {
+		if c.check {
+			continue // not matched against Asterisk: it may be talking
+		}
 		if _, ok := e.queues[c.QueueID]; !ok {
 			e.cancelLegs(func(l *leg) bool { return l.turnID == c.ID })
 			if c.State == TurnWaiting && !c.left {
@@ -997,32 +1067,16 @@ func (e *Engine) judge() {
 		if c.State != TurnWaiting || c.left || e.pending || !known || !c.haveExits {
 			continue
 		}
-		if !Staffed(e.world(), c.QueueID) && !e.unread(c.QueueID) {
+		if !Staffed(e.world(), c.QueueID) {
 			e.eject(c, OutcomeNobody)
 		}
 	}
 }
 
-// unread reports whether someone who could answer has a phone whose state was
-// never read, so that the queue cannot be called unstaffed.
-func (e *Engine) unread(queueID string) bool {
-	for _, m := range e.members[queueID] {
-		if !m.Joined || m.Paused {
-			continue
-		}
-		for _, endpoint := range m.Endpoints {
-			if _, ok := e.devices[endpoint]; !ok {
-				return true
-			}
-		}
-	}
-	return false
-}
-
 // runTimers sends each waiting caller to the earliest event that is due.
 func (e *Engine) runTimers() {
 	for _, c := range e.ordered() {
-		if c.State != TurnWaiting || c.left {
+		if c.State != TurnWaiting || c.left || c.check {
 			continue
 		}
 		if _, ok := e.queues[c.QueueID]; !ok {
@@ -1042,7 +1096,7 @@ func (e *Engine) runTimers() {
 }
 
 func (e *Engine) fire(c *call, seconds int) {
-	e.refreshExits(c)
+	_ = e.refreshExits(c)
 	to := c.exits.After[seconds]
 	c.Fired = append(c.Fired, seconds)
 	if to == (Target{}) {
@@ -1053,7 +1107,12 @@ func (e *Engine) fire(c *call, seconds int) {
 	e.watch(c.ChannelID)
 	c.State = TurnBranch
 	_ = e.save(c)
-	if err := e.continueCall(c.ChannelID, to, map[string]string{"ECHOPBX_H": "0"}); err != nil {
+	vars := map[string]string{"ECHOPBX_H": "0"}
+	err := e.continueCall(c.ChannelID, to, vars)
+	if err != nil {
+		err = e.continueCall(c.ChannelID, to, vars)
+	}
+	if err != nil {
 		e.log.Warn("run queue event", zap.Error(err))
 		c.State = TurnWaiting
 		_ = e.save(c)
@@ -1076,7 +1135,9 @@ func (e *Engine) warn(what string, err error) {
 func (e *Engine) startMusic(c *call) {
 	ctx, cancel := e.callContext()
 	defer cancel()
-	e.warn("start music", e.tel.StartMusic(ctx, c.ChannelID, e.queues[c.QueueID].Music))
+	err := e.tel.StartMusic(ctx, c.ChannelID, e.queues[c.QueueID].Music)
+	e.warn("start music", err)
+	c.silent = err != nil
 }
 
 func (e *Engine) stopMusic(channel string) {
