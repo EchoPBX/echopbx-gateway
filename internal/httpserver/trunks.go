@@ -67,6 +67,10 @@ func (s *Server) checkLineInput(w http.ResponseWriter, r *http.Request, input *s
 		http.Error(w, "trunk name must be 1–100 characters", http.StatusBadRequest)
 		return false
 	}
+	// Without a number the line hangs up until one is chosen.
+	if input.InboundNumber == "" {
+		return true
+	}
 	if !lineNumberPattern.MatchString(input.InboundNumber) {
 		http.Error(w, "choose the number that incoming calls ring", http.StatusBadRequest)
 		return false
