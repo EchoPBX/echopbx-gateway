@@ -27,12 +27,13 @@ CREATE TABLE public.queues (
     CONSTRAINT queues_tenant_number_unique UNIQUE (tenant_id, number),
     CONSTRAINT queues_tenant_id_unique UNIQUE (tenant_id, id),
     CONSTRAINT queues_name_length CHECK (char_length(name) BETWEEN 1 AND 80),
+    CONSTRAINT queues_number_format CHECK (number ~ '^[0-9]{2,12}$'),
     CONSTRAINT queues_strategy_check CHECK (strategy IN ('ringall', 'longestidle', 'roundrobin', 'inorder')),
-    CONSTRAINT queues_ring_check CHECK (ring_seconds BETWEEN 1 AND 3600),
-    CONSTRAINT queues_retry_check CHECK (retry_seconds BETWEEN 1 AND 3600),
-    CONSTRAINT queues_wrapup_check CHECK (wrapup_seconds BETWEEN 1 AND 3600),
-    CONSTRAINT queues_max_callers_check CHECK (max_callers >= 0),
-    CONSTRAINT queues_autopause_check CHECK (autopause_after >= 0)
+    CONSTRAINT queues_ring_check CHECK (ring_seconds BETWEEN 5 AND 120),
+    CONSTRAINT queues_retry_check CHECK (retry_seconds BETWEEN 0 AND 60),
+    CONSTRAINT queues_wrapup_check CHECK (wrapup_seconds BETWEEN 0 AND 600),
+    CONSTRAINT queues_max_callers_check CHECK (max_callers BETWEEN 0 AND 1000),
+    CONSTRAINT queues_autopause_check CHECK (autopause_after BETWEEN 0 AND 20)
 );
 
 -- A row exists only for an extension allowed in the queue. The composite key

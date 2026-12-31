@@ -13,20 +13,11 @@ const queueColumns = `q.id::text,t.id::text,t.number,q.key,q.name,q.number,q.str
 
 const queueFrom = ` FROM queues q JOIN tenants t ON t.id=q.tenant_id`
 
-// queueDefaults fills the settings a caller may leave at zero. Zero max callers
-// and zero autopause are real values (no limit, off), so they are kept.
+// queueDefaults fills an empty strategy and music name. Numbers are stored as
+// given: zero is a real value for retry, wrapup, max callers and autopause.
 func queueDefaults(c queue.Config) queue.Config {
 	if c.Strategy == "" {
 		c.Strategy = queue.StrategyRingAll
-	}
-	if c.RingSeconds == 0 {
-		c.RingSeconds = 20
-	}
-	if c.RetrySeconds == 0 {
-		c.RetrySeconds = 5
-	}
-	if c.WrapupSeconds == 0 {
-		c.WrapupSeconds = 10
 	}
 	if c.Music == "" {
 		c.Music = "default"
@@ -68,10 +59,13 @@ func (r *Repository) queryQueues(ctx context.Context, query string, args ...any)
 	return out, rows.Err()
 }
 
-// SaveQueue creates the queue when it has no ID and replaces it otherwise.
-// Settings left at zero take their defaults.
+// SaveQueue creates the queue when it has no ID and replaces it otherwise. The
+// settings are checked against their ranges first; see queue.Config.Validate.
 func (r *Repository) SaveQueue(ctx context.Context, tenantID string, c queue.Config) (queue.Config, error) {
 	c = queueDefaults(c)
+	if err := c.Validate(); err != nil {
+		return queue.Config{}, err
+	}
 	if c.ID == "" {
 		return scanQueue(r.db.QueryRowContext(ctx,
 			`WITH q AS (INSERT INTO queues(tenant_id,name,number,strategy,ring_seconds,retry_seconds,wrapup_seconds,max_callers,autopause_after,music)
@@ -97,7 +91,8 @@ func (r *Repository) DeleteQueue(ctx context.Context, tenantID, id string) error
 }
 
 // QueueMembers lists the extensions allowed in a queue. Endpoints are empty
-// when the extension is disabled.
+// when the extension is disabled. It takes no tenant ID: the caller must check
+// that the queue belongs to its tenant first.
 func (r *Repository) QueueMembers(ctx context.Context, queueID string) ([]queue.Member, error) {
 	rows, err := r.db.QueryContext(ctx, `SELECT e.id::text,e.extension,e.enabled,e.sip_endpoint_id,e.softphone_enabled,e.sip_enabled,m.joined,m.paused,m.missed,m.last_call_at
 		FROM queue_members m JOIN extensions e ON e.tenant_id=m.tenant_id AND e.id=m.extension_id
@@ -150,7 +145,9 @@ func (r *Repository) SetAllowed(ctx context.Context, tenantID, queueID string, e
 	return tx.Commit()
 }
 
-// SetMemberState records a member's joined, paused and missed-call state.
+// SetMemberState records a member's joined, paused and missed-call state. It
+// returns sql.ErrNoRows when the extension is not a member. It takes no tenant
+// ID: the caller must check that the queue belongs to its tenant first.
 func (r *Repository) SetMemberState(ctx context.Context, queueID, extensionID string, joined, paused bool, missed int) error {
 	result, err := r.db.ExecContext(ctx, `UPDATE queue_members SET joined=$3,paused=$4,missed=$5 WHERE queue_id=$1::uuid AND extension_id=$2::uuid`, queueID, extensionID, joined, paused, missed)
 	if err != nil {
@@ -159,18 +156,24 @@ func (r *Repository) SetMemberState(ctx context.Context, queueID, extensionID st
 	return requireRow(result)
 }
 
-// SaveTurn inserts the turn, or updates it when its ID is already stored.
+// SaveTurn inserts the turn, or updates it when its ID is already stored. An
+// update applies only within the turn's own tenant and queue; a turn ID that
+// belongs to another tenant or queue returns sql.ErrNoRows and changes nothing.
 func (r *Repository) SaveTurn(ctx context.Context, t queue.Turn) error {
 	fired := make(pq.Int64Array, len(t.Fired))
 	for i, v := range t.Fired {
 		fired[i] = int64(v)
 	}
-	_, err := r.db.ExecContext(ctx, `INSERT INTO queue_turns(id,tenant_id,queue_id,channel_id,channel_name,caller,priority,arrived_at,state,flow_id,node_id,fired,answered_by,outcome)
+	result, err := r.db.ExecContext(ctx, `INSERT INTO queue_turns(id,tenant_id,queue_id,channel_id,channel_name,caller,priority,arrived_at,state,flow_id,node_id,fired,answered_by,outcome)
 		VALUES($1::uuid,$2::uuid,$3::uuid,$4,$5,$6,$7,$8,$9,$10,$11,$12::integer[],$13,$14)
 		ON CONFLICT (id) DO UPDATE SET channel_id=EXCLUDED.channel_id,channel_name=EXCLUDED.channel_name,caller=EXCLUDED.caller,priority=EXCLUDED.priority,
-			state=EXCLUDED.state,flow_id=EXCLUDED.flow_id,node_id=EXCLUDED.node_id,fired=EXCLUDED.fired,answered_by=EXCLUDED.answered_by,outcome=EXCLUDED.outcome`,
+			state=EXCLUDED.state,flow_id=EXCLUDED.flow_id,node_id=EXCLUDED.node_id,fired=EXCLUDED.fired,answered_by=EXCLUDED.answered_by,outcome=EXCLUDED.outcome
+		WHERE queue_turns.tenant_id=EXCLUDED.tenant_id AND queue_turns.queue_id=EXCLUDED.queue_id`,
 		t.ID, t.TenantID, t.QueueID, t.ChannelID, t.ChannelName, t.Caller, t.Priority, t.ArrivedAt, string(t.State), t.FlowID, t.NodeID, fired, t.AnsweredBy, string(t.Outcome))
-	return noRowsForBadID(err)
+	if err != nil {
+		return noRowsForBadID(err)
+	}
+	return requireRow(result)
 }
 
 // OpenTurns lists every turn that has not ended, across tenants, oldest first.

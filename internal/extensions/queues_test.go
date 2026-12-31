@@ -2,7 +2,10 @@ package extensions
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -21,23 +24,34 @@ func (d *testDB) queueTurn(tenantID, queueID, channel string, state queue.TurnSt
 	}
 }
 
+// newQueue saves a queue of tenantID with the default settings.
+func (d *testDB) newQueue(tenantID, name, number string) queue.Config {
+	d.t.Helper()
+	cfg := queue.DefaultConfig()
+	cfg.Name, cfg.Number = name, number
+	saved, err := d.repo.SaveQueue(context.Background(), tenantID, cfg)
+	if err != nil {
+		d.t.Fatalf("save queue %s: %v", name, err)
+	}
+	return saved
+}
+
 func TestAQueueKeepsItsSettings(t *testing.T) {
 	d := newTestDB(t).migrate()
 	ctx := context.Background()
 	a := d.defaultTenantID()
 
-	saved, err := d.repo.SaveQueue(ctx, a, queue.Config{Name: "Sales", Number: "600"})
+	cfg := queue.DefaultConfig()
+	cfg.Name, cfg.Number = "Sales", "600"
+	saved, err := d.repo.SaveQueue(ctx, a, cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if saved.ID == "" || saved.Key == 0 || saved.TenantNumber != 1 || saved.TenantID != a {
 		t.Fatalf("saved identity = %+v", saved)
 	}
-	want := queue.Config{
-		ID: saved.ID, TenantID: a, TenantNumber: 1, Key: saved.Key, Name: "Sales", Number: "600",
-		Strategy: queue.StrategyRingAll, RingSeconds: 20, RetrySeconds: 5, WrapupSeconds: 10,
-		MaxCallers: 0, AutopauseAfter: 0, Music: "default",
-	}
+	want := cfg
+	want.ID, want.TenantID, want.TenantNumber, want.Key = saved.ID, a, 1, saved.Key
 	if saved != want {
 		t.Fatalf("defaults = %+v, want %+v", saved, want)
 	}
@@ -66,14 +80,81 @@ func TestAQueueKeepsItsSettings(t *testing.T) {
 	}
 }
 
+func TestZeroRetryAndWrapupSurviveARoundTrip(t *testing.T) {
+	d := newTestDB(t).migrate()
+	ctx := context.Background()
+	a := d.defaultTenantID()
+
+	cfg := queue.DefaultConfig()
+	cfg.Name, cfg.Number = "Quick", "603"
+	cfg.RetrySeconds, cfg.WrapupSeconds = 0, 0
+	saved, err := d.repo.SaveQueue(ctx, a, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if saved.RetrySeconds != 0 || saved.WrapupSeconds != 0 {
+		t.Fatalf("zero retry/wrapup came back as %d/%d", saved.RetrySeconds, saved.WrapupSeconds)
+	}
+	list, err := d.repo.ListQueues(ctx, a)
+	if err != nil || len(list) != 1 || list[0] != saved {
+		t.Fatalf("listed = %+v, err %v", list, err)
+	}
+
+	// Zero stored by an update survives too.
+	saved.RetrySeconds = 0
+	updated, err := d.repo.SaveQueue(ctx, a, saved)
+	if err != nil || updated.RetrySeconds != 0 {
+		t.Fatalf("updated = %+v, err %v", updated, err)
+	}
+}
+
+func TestOutOfRangeValuesAreRefused(t *testing.T) {
+	d := newTestDB(t).migrate()
+	ctx := context.Background()
+	a := d.defaultTenantID()
+
+	cases := []struct {
+		name   string
+		mutate func(*queue.Config)
+	}{
+		{"ring 4", func(c *queue.Config) { c.RingSeconds = 4 }},
+		{"ring 121", func(c *queue.Config) { c.RingSeconds = 121 }},
+		{"retry 61", func(c *queue.Config) { c.RetrySeconds = 61 }},
+		{"wrapup 601", func(c *queue.Config) { c.WrapupSeconds = 601 }},
+		{"max callers 1001", func(c *queue.Config) { c.MaxCallers = 1001 }},
+		{"autopause 21", func(c *queue.Config) { c.AutopauseAfter = 21 }},
+		{"name 81 characters", func(c *queue.Config) { c.Name = strings.Repeat("n", 81) }},
+		{"number of one digit", func(c *queue.Config) { c.Number = "1" }},
+		{"number of 13 digits", func(c *queue.Config) { c.Number = "1234567890123" }},
+		{"number with letters", func(c *queue.Config) { c.Number = "12a" }},
+		{"unknown strategy", func(c *queue.Config) { c.Strategy = "random" }},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := queue.DefaultConfig()
+			cfg.Name, cfg.Number = "Sales", "600"
+			tc.mutate(&cfg)
+			if _, err := d.repo.SaveQueue(ctx, a, cfg); err == nil {
+				t.Fatal("SaveQueue accepted an out-of-range value")
+			}
+		})
+	}
+	if n := d.value(`SELECT count(*)::text FROM queues`); n != "0" {
+		t.Fatalf("%s queues stored after refusals", n)
+	}
+
+	// The database refuses the same values even when the Go check is bypassed.
+	_, err := d.migrator.Exec(`INSERT INTO queues(tenant_id,name,number,ring_seconds) VALUES($1,'Direct','604',4)`, a)
+	wantPQ(t, err, "23514")
+	_, err = d.migrator.Exec(`INSERT INTO queues(tenant_id,name,number) VALUES($1,'Direct','1')`, a)
+	wantPQ(t, err, "23514")
+}
+
 func TestOnlyAllowedExtensionsAreMembers(t *testing.T) {
 	d := newTestDB(t).migrate()
 	ctx := context.Background()
 	a := d.defaultTenantID()
-	q, err := d.repo.SaveQueue(ctx, a, queue.Config{Name: "Support", Number: "601"})
-	if err != nil {
-		t.Fatal(err)
-	}
+	q := d.newQueue(a, "Support", "601")
 	e1 := d.extension(a, "2001", "echopbx_2001")
 	e2 := d.extension(a, "2002", "echopbx_2002")
 	e3 := d.extension(a, "2003", "echopbx_2003")
@@ -119,14 +200,26 @@ func TestOnlyAllowedExtensionsAreMembers(t *testing.T) {
 	}
 }
 
+func TestSetMemberStateNeedsAMember(t *testing.T) {
+	d := newTestDB(t).migrate()
+	ctx := context.Background()
+	a := d.defaultTenantID()
+	q := d.newQueue(a, "Sales", "600")
+	e := d.extension(a, "2001", "echopbx_2001")
+
+	if err := d.repo.SetMemberState(ctx, q.ID, e, true, false, 0); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("state for a non-member: err = %v, want sql.ErrNoRows", err)
+	}
+	if n := d.value(`SELECT count(*)::text FROM queue_members`); n != "0" {
+		t.Fatalf("queue_members rows = %s after refused state change", n)
+	}
+}
+
 func TestMemberEndpointsFollowEnabledDevices(t *testing.T) {
 	d := newTestDB(t).migrate()
 	ctx := context.Background()
 	a := d.defaultTenantID()
-	q, err := d.repo.SaveQueue(ctx, a, queue.Config{Name: "Front", Number: "602"})
-	if err != nil {
-		t.Fatal(err)
-	}
+	q := d.newQueue(a, "Front", "602")
 	e := d.extension(a, "2001", "echopbx_2001")
 	if err := d.repo.SetAllowed(ctx, a, q.ID, []string{e}); err != nil {
 		t.Fatal(err)
@@ -160,10 +253,7 @@ func TestAnotherTenantsExtensionCannotBeAllowed(t *testing.T) {
 	ctx := context.Background()
 	a := d.defaultTenantID()
 	b := d.tenant("Bravo").ID
-	q, err := d.repo.SaveQueue(ctx, a, queue.Config{Name: "Sales", Number: "600"})
-	if err != nil {
-		t.Fatal(err)
-	}
+	q := d.newQueue(a, "Sales", "600")
 	foreign := d.extension(b, "2001", "echopbx_t002_2001")
 
 	if err := d.repo.SetAllowed(ctx, a, q.ID, []string{foreign}); err == nil {
@@ -174,14 +264,29 @@ func TestAnotherTenantsExtensionCannotBeAllowed(t *testing.T) {
 	}
 }
 
+func TestAnotherTenantsQueueIsNotListed(t *testing.T) {
+	d := newTestDB(t).migrate()
+	ctx := context.Background()
+	a := d.defaultTenantID()
+	b := d.tenant("Bravo").ID
+	qa := d.newQueue(a, "Sales", "600")
+
+	if list, err := d.repo.ListQueues(ctx, b); err != nil || len(list) != 0 {
+		t.Fatalf("tenant B lists tenant A's queue: %+v, err %v", list, err)
+	}
+	if err := d.repo.DeleteQueue(ctx, b, qa.ID); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("tenant B deleted tenant A's queue: err = %v", err)
+	}
+	if list, _ := d.repo.ListQueues(ctx, a); len(list) != 1 {
+		t.Fatalf("tenant A lost its queue: %+v", list)
+	}
+}
+
 func TestDeletingAnExtensionRemovesItFromQueues(t *testing.T) {
 	d := newTestDB(t).migrate()
 	ctx := context.Background()
 	a := d.defaultTenantID()
-	q, err := d.repo.SaveQueue(ctx, a, queue.Config{Name: "Sales", Number: "600"})
-	if err != nil {
-		t.Fatal(err)
-	}
+	q := d.newQueue(a, "Sales", "600")
 	e := d.extension(a, "2001", "echopbx_2001")
 	if err := d.repo.SetAllowed(ctx, a, q.ID, []string{e}); err != nil {
 		t.Fatal(err)
@@ -197,10 +302,7 @@ func TestOpenTurnsSurvive(t *testing.T) {
 	d := newTestDB(t).migrate()
 	ctx := context.Background()
 	a := d.defaultTenantID()
-	q, err := d.repo.SaveQueue(ctx, a, queue.Config{Name: "Sales", Number: "600"})
-	if err != nil {
-		t.Fatal(err)
-	}
+	q := d.newQueue(a, "Sales", "600")
 
 	waiting := d.queueTurn(a, q.ID, "chan-waiting", queue.TurnWaiting)
 	connected := d.queueTurn(a, q.ID, "chan-connected", queue.TurnConnected)
@@ -232,6 +334,31 @@ func TestOpenTurnsSurvive(t *testing.T) {
 	}
 	if open[0].FlowID != "flow-1" || open[0].NodeID != "node-1" || open[0].Caller != "8000000001" {
 		t.Fatalf("turn fields lost: %+v", open[0])
+	}
+}
+
+func TestAnotherTenantsTurnCannotBeOverwritten(t *testing.T) {
+	d := newTestDB(t).migrate()
+	ctx := context.Background()
+	a := d.defaultTenantID()
+	b := d.tenant("Bravo").ID
+	qa := d.newQueue(a, "Sales", "600")
+	qb := d.newQueue(b, "Sales", "600")
+
+	turn := d.queueTurn(a, qa.ID, "chan-a", queue.TurnWaiting)
+	if err := d.repo.SaveTurn(ctx, turn); err != nil {
+		t.Fatal(err)
+	}
+
+	// Tenant B reuses tenant A's turn ID.
+	hijack := turn
+	hijack.TenantID, hijack.QueueID, hijack.ChannelID = b, qb.ID, "chan-b"
+	hijack.State, hijack.Outcome = queue.TurnEnded, queue.OutcomeLost
+	if err := d.repo.SaveTurn(ctx, hijack); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("overwrite of another tenant's turn: err = %v, want sql.ErrNoRows", err)
+	}
+	if got := d.value(`SELECT state||'|'||tenant_id::text||'|'||channel_id FROM queue_turns WHERE id=$1`, turn.ID); got != "waiting|"+a+"|chan-a" {
+		t.Fatalf("stored turn = %q", got)
 	}
 }
 
