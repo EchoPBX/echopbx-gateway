@@ -17,6 +17,10 @@ import (
 	"go.uber.org/zap"
 )
 
+// handshakeTimeout bounds the opening of the event connection; without it a
+// server that accepts and never answers is waited for until shutdown.
+var handshakeTimeout = 10 * time.Second
+
 type Client struct {
 	mu         sync.RWMutex
 	cfg        *config.Config
@@ -91,7 +95,7 @@ func (c *Client) Run(ctx context.Context) {
 			}
 			continue
 		}
-		d := websocket.Dialer{TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12}}
+		d := websocket.Dialer{TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12}, HandshakeTimeout: handshakeTimeout}
 		auth := base64.StdEncoding.EncodeToString([]byte(cfg.ARI.Username + ":" + cfg.ARI.Password))
 		header := http.Header{"User-Agent": {"echopbx-gateway"}, "Authorization": {"Basic " + auth}}
 		conn, response, err := d.DialContext(ctx, u.String(), header)

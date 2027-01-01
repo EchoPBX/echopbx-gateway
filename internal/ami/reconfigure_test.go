@@ -44,6 +44,7 @@ func TestSettingsCanBeChangedWhileRunning(t *testing.T) {
 	unconfigured()
 
 	c.Reconfigure(one.addr, "u1", "s1")
+	connected(t, c)
 	if err := redirect(c, 5*time.Second); err != nil {
 		t.Fatal(err)
 	}
@@ -53,6 +54,7 @@ func TestSettingsCanBeChangedWhileRunning(t *testing.T) {
 
 	// The same settings keep the connection.
 	c.Reconfigure(one.addr, "u1", "s1")
+	connected(t, c)
 	if err := redirect(c, 5*time.Second); err != nil {
 		t.Fatal(err)
 	}
@@ -61,6 +63,7 @@ func TestSettingsCanBeChangedWhileRunning(t *testing.T) {
 	}
 
 	c.Reconfigure(two.addr, "u2", "s2")
+	connected(t, c)
 	if err := redirect(c, 5*time.Second); err != nil {
 		t.Fatal(err)
 	}

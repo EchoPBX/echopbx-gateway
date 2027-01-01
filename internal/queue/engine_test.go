@@ -41,6 +41,7 @@ type fakePBX struct {
 	peerErrFor                                                                                      map[string]error
 	continueFails                                                                                   int // this many Continue calls fail first
 	deviceReads                                                                                     int // DeviceState calls
+	noPullBack                                                                                      bool
 }
 
 func (f *fakePBX) add(format string, args ...any) {
@@ -100,6 +101,11 @@ func (f *fakePBX) PullBack(_ context.Context, name string, to Target) error {
 	defer f.mu.Unlock()
 	f.add("pullback %s %s/%s", name, to.Context, to.Exten)
 	return f.pullErr
+}
+func (f *fakePBX) CanPullBack() bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return !f.noPullBack
 }
 func (f *fakePBX) Watch(_ context.Context, ch string) error {
 	f.do(func() { f.add("watch %s", ch) })

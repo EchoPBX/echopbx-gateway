@@ -63,7 +63,7 @@ func (c *Client) Action(ctx context.Context, name string, fields map[string]stri
 		}
 		flat = append(flat, k, v)
 	}
-	msgs, err := c.send(ctx, name, flat...)
+	msgs, err := c.send(ctx, true, name, flat...)
 	if err != nil {
 		return nil, fmt.Errorf("AMI %s: %w", name, err)
 	}

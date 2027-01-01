@@ -111,6 +111,7 @@ func TestRedirectLogsInAndReconnects(t *testing.T) {
 	})
 	c := New(f.addr, "echopbx", "ami-secret", zap.NewNop())
 	run(t, c)
+	connected(t, c)
 
 	if err := c.Redirect(within(t, 5*time.Second), "PJSIP/caller-00000001", "echopbx-t001-flows", "qback"); err != nil {
 		t.Fatal(err)
@@ -131,6 +132,7 @@ func TestRedirectLogsInAndReconnects(t *testing.T) {
 		t.Fatal("a Redirect cut off by a dropped connection succeeded")
 	}
 	f.next(t)
+	connected(t, c)
 	if err := c.Redirect(within(t, 5*time.Second), "PJSIP/b-2", "ctx", "s"); err != nil {
 		t.Fatalf("after the reconnect: %v", err)
 	}
@@ -148,6 +150,7 @@ func TestRedirectReportsARefusal(t *testing.T) {
 	})
 	c := New(f.addr, "echopbx", "ami-secret", zap.NewNop())
 	run(t, c)
+	connected(t, c)
 	err := c.Redirect(within(t, 5*time.Second), "PJSIP/a-1", "ctx", "s")
 	if err == nil || !strings.Contains(err.Error(), "from the server") {
 		t.Fatalf("err = %v", err)
@@ -173,6 +176,7 @@ func TestRedirectRefusesLineBreaks(t *testing.T) {
 	f := newFakeAMI(t, func(map[string]string) string { return "Success" })
 	c := New(f.addr, "echopbx", "ami-secret", zap.NewNop())
 	run(t, c)
+	connected(t, c)
 	const inject = "x\r\n\r\nAction: Originate"
 	for _, args := range [][3]string{
 		{inject, "ctx", "s"}, {"PJSIP/a-1", inject, "s"}, {"PJSIP/a-1", "ctx", inject},

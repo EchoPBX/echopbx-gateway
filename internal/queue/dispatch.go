@@ -223,14 +223,12 @@ func free(w World, q Config, m Member) bool {
 	return !w.Now.Before(m.LastCallAt.Add(time.Duration(q.WrapupSeconds) * time.Second))
 }
 
-// reachable: at least one endpoint is neither UNAVAILABLE nor UNKNOWN.
+// reachable: at least one endpoint is in a state a working phone can have. Any
+// other, such as INVALID for an endpoint Asterisk does not know, is not.
 func reachable(w World, m Member) bool {
 	for _, ep := range m.Endpoints {
-		s, ok := w.Devices[ep]
-		if !ok {
-			s = DeviceUnknown
-		}
-		if s != DeviceUnavailable && s != DeviceUnknown {
+		switch w.Devices[ep] {
+		case DeviceNotInUse, DeviceInUse, DeviceBusy, DeviceRinging, DeviceRingInUse, DeviceOnHold:
 			return true
 		}
 	}

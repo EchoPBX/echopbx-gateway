@@ -17,13 +17,16 @@ import (
 )
 
 const (
-	dialTimeout = 5 * time.Second // also bounds the login
-	retryAfter  = time.Second
+	dialTimeout   = 5 * time.Second // also bounds the login
+	retryAfter    = time.Second
+	rejectedAfter = 30 * time.Second // the longest pause after rejected logins
 )
 
 var (
 	errDisconnected  = errors.New("AMI connection lost")
 	errNotConfigured = errors.New("AMI is not configured")
+	errNotConnected  = errors.New("AMI is not connected")
+	errRejected      = errors.New("AMI login rejected")
 )
 
 // message is one block of "Key: value" lines.
@@ -32,6 +35,9 @@ type message map[string]string
 // Client keeps one logged-in AMI connection. Errors never carry the secret.
 type Client struct {
 	log *zap.Logger
+
+	retry         time.Duration // between attempts; set before Run
+	retryRejected time.Duration // the most, as rejected logins double it
 
 	write sync.Mutex // one action on the wire at a time
 
@@ -59,7 +65,7 @@ type settings struct{ addr, user, secret string }
 // New takes an empty address to mean that there is no AMI: nothing is dialled
 // and every action fails, until Reconfigure gives one.
 func New(addr, user, secret string, log *zap.Logger) *Client {
-	return &Client{set: settings{addr, user, secret}, log: log,
+	return &Client{set: settings{addr, user, secret}, log: log, retry: retryAfter, retryRejected: rejectedAfter,
 		changed: make(chan struct{}), ready: make(chan struct{}), pending: map[string]*pending{},
 		events: make(chan message, eventBacklog)}
 }
@@ -91,25 +97,32 @@ func (c *Client) Run(ctx context.Context) {
 		defer dispatch.Done()
 		c.dispatch(ctx)
 	}()
+	pause := c.retry // after the next rejected login
 	for ctx.Err() == nil {
 		c.mu.Lock()
 		set, changed := c.set, c.changed
 		c.mu.Unlock()
 		var retry <-chan time.Time // never, without an address
 		if set.addr != "" {
-			c.connect(ctx, set, changed)
-			retry = time.After(retryAfter)
+			next := c.retry
+			if errors.Is(c.connect(ctx, set, changed), errRejected) {
+				next, pause = pause, min(2*pause, c.retryRejected)
+			} else {
+				pause = c.retry
+			}
+			retry = time.After(next)
 		}
 		select {
 		case <-ctx.Done():
 		case <-changed:
+			pause = c.retry
 		case <-retry:
 		}
 	}
 }
 
 // connect serves one connection, which new settings end.
-func (c *Client) connect(ctx context.Context, set settings, changed <-chan struct{}) {
+func (c *Client) connect(ctx context.Context, set settings, changed <-chan struct{}) error {
 	own, cancel := context.WithCancel(ctx)
 	defer cancel()
 	go func() {
@@ -119,9 +132,11 @@ func (c *Client) connect(ctx context.Context, set settings, changed <-chan struc
 		case <-own.Done():
 		}
 	}()
-	if err := c.serve(own, set); err != nil && own.Err() == nil {
+	err := c.serve(own, set)
+	if err != nil && own.Err() == nil {
 		c.log.Warn("AMI", zap.Error(err))
 	}
+	return err
 }
 
 // serve is one connection: log in, then read until it fails.
@@ -190,7 +205,7 @@ func (c *Client) login(conn net.Conn, r *bufio.Reader, set settings) error {
 		case "Success":
 			return conn.SetDeadline(time.Time{})
 		default:
-			return errors.New("AMI login rejected")
+			return errRejected
 		}
 	}
 }
@@ -256,6 +271,17 @@ func (c *Client) dropLocked() {
 	}
 }
 
+// Connected reports whether there is a logged-in connection. A nil client, a
+// gateway with no AMI, never has one.
+func (c *Client) Connected() bool {
+	if c == nil {
+		return false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.conn != nil
+}
+
 // Redirect sends a channel, wherever it is, to priority 1 of context,exten.
 func (c *Client) Redirect(ctx context.Context, channel, dialplanContext, exten string) error {
 	for _, v := range []string{channel, dialplanContext, exten} {
@@ -263,7 +289,8 @@ func (c *Client) Redirect(ctx context.Context, channel, dialplanContext, exten s
 			return errors.New("AMI Redirect: empty value or line break")
 		}
 	}
-	answers, err := c.send(ctx, "Redirect", "Channel", channel, "Context", dialplanContext, "Exten", exten, "Priority", "1")
+	// Without waiting for a connection: the queues call this and must not stall.
+	answers, err := c.send(ctx, false, "Redirect", "Channel", channel, "Context", dialplanContext, "Exten", exten, "Priority", "1")
 	if err != nil {
 		return fmt.Errorf("AMI Redirect: %w", err)
 	}
@@ -273,11 +300,11 @@ func (c *Client) Redirect(ctx context.Context, channel, dialplanContext, exten s
 	return nil
 }
 
-// send sends one action, waiting for a connection if there is none, and
-// returns its answer: one block, or the entries of a list. The caller has
-// checked the fields for line breaks.
-func (c *Client) send(ctx context.Context, name string, fields ...string) ([]message, error) {
-	conn, id, answers, err := c.register(ctx)
+// send sends one action, waiting for a connection if asked to, and returns its
+// answer: one block, or the entries of a list. The caller has checked the fields
+// for line breaks.
+func (c *Client) send(ctx context.Context, wait bool, name string, fields ...string) ([]message, error) {
+	conn, id, answers, err := c.register(ctx, wait)
 	if err != nil {
 		return nil, err
 	}
@@ -315,7 +342,7 @@ func (c *Client) send(ctx context.Context, name string, fields ...string) ([]mes
 	}
 }
 
-func (c *Client) register(ctx context.Context) (net.Conn, string, chan []message, error) {
+func (c *Client) register(ctx context.Context, wait bool) (net.Conn, string, chan []message, error) {
 	for {
 		c.mu.Lock()
 		if conn := c.conn; conn != nil {
@@ -330,6 +357,9 @@ func (c *Client) register(ctx context.Context) (net.Conn, string, chan []message
 		c.mu.Unlock()
 		if none {
 			return nil, "", nil, errNotConfigured
+		}
+		if !wait {
+			return nil, "", nil, errNotConnected
 		}
 		select {
 		case <-ready:

@@ -89,11 +89,15 @@ their dialplan needs tenant contexts (above).
   line registrations: `ASTERISK_AMI_ADDRESS` (`host:port`),
   `ASTERISK_AMI_USERNAME` and `ASTERISK_AMI_PASSWORD` (YAML `ami`), all three or
   none. Give the AMI user `write = call` and `read = security`, limited to the
-  gateway's address. Without AMI, a member who answers while the caller is in a
-  branch is hung up.
+  gateway's address. In `manager.conf`, write `deny` before `permit`: the last
+  rule that matches wins. Without AMI, or while not logged in, callers in an
+  event branch are not offered to members.
 - The ARI user must not be read-only.
-- SIGHUP reloads the ARI and AMI settings. Queues that were off at startup need
-  a restart to start.
+- Run one gateway at a time: stop the old one before starting its replacement
+  (Kubernetes: one replica, strategy `Recreate`).
+- SIGHUP reloads the ARI and AMI settings, but does not move the ARI event
+  connection to a new server or user: restart after changing those. Queues that
+  were off at startup need a restart to start.
 
 ## Extension devices
 

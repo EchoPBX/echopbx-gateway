@@ -3,6 +3,7 @@ package queue
 import (
 	"context"
 	"errors"
+	"slices"
 	"strconv"
 	"time"
 
@@ -55,11 +56,16 @@ func (e *Engine) readQueues() error {
 
 func (e *Engine) readMembers() error {
 	var failed []error
+	hung := false
 	for _, q := range e.queues {
 		if err := e.loadMembers(q.ID); err != nil {
 			failed = append(failed, err)
 		}
-		e.refreshDevices(q.ID)
+		if hung {
+			e.skipDevices(q.ID)
+		} else {
+			hung = e.refreshDevices(q.ID)
+		}
 	}
 	return errors.Join(failed...)
 }
@@ -100,42 +106,83 @@ func (e *Engine) loadUnloaded() {
 		if errors.Is(err, context.DeadlineExceeded) {
 			return
 		}
-		if err == nil {
-			e.refreshDevices(queueID)
+		if err == nil && e.refreshDevices(queueID) {
+			return
 		}
 	}
 }
 
-func (e *Engine) refreshDevices(queueID string) {
+// The device reads below stop at the first timeout: a hanging Asterisk is not
+// waited for once per phone. What is skipped is read again on a later tick.
+
+// refreshDevices reads every member device of a queue, and reports a timeout.
+func (e *Engine) refreshDevices(queueID string) (hung bool) {
+	return e.readDevices(e.endpoints(queueID))
+}
+
+// readNewDevices reads the member devices of a queue with no known state. The
+// others are kept up to date by their events.
+func (e *Engine) readNewDevices(queueID string) {
+	e.readDevices(slices.DeleteFunc(e.endpoints(queueID), func(endpoint string) bool {
+		_, known := e.devices[endpoint]
+		return known
+	}))
+}
+
+func (e *Engine) skipDevices(queueID string) {
+	for _, endpoint := range e.endpoints(queueID) {
+		e.unread(endpoint)
+	}
+}
+
+func (e *Engine) endpoints(queueID string) (out []string) {
 	for _, m := range e.members[queueID] {
-		for _, endpoint := range m.Endpoints {
-			e.readDevice(endpoint)
+		out = append(out, m.Endpoints...)
+	}
+	return out
+}
+
+func (e *Engine) readDevices(endpoints []string) (hung bool) {
+	for _, endpoint := range endpoints {
+		if hung {
+			e.unread(endpoint)
+		} else {
+			hung = errors.Is(e.readDevice(endpoint), context.DeadlineExceeded)
 		}
 	}
+	return hung
 }
 
 func (e *Engine) readUnreadable() {
 	for endpoint := range e.unreadable {
-		e.readDevice(endpoint)
+		if errors.Is(e.readDevice(endpoint), context.DeadlineExceeded) {
+			return
+		}
 	}
 }
 
-func (e *Engine) readDevice(endpoint string) {
+func (e *Engine) readDevice(endpoint string) error {
 	ctx, cancel := e.callContext()
 	defer cancel()
 	state, err := e.tel.DeviceState(ctx, endpoint)
 	if err != nil {
 		e.log.Warn("read device state", zap.String("endpoint", endpoint), zap.Error(err))
-		// Never read: unavailable, so that "nobody there" still works. A state
-		// read earlier stands.
-		if _, ok := e.devices[endpoint]; !ok {
-			e.devices[endpoint] = DeviceUnavailable
-			e.unreadable[endpoint] = true
-		}
-		return
+		e.unread(endpoint)
+		return err
 	}
 	e.devices[endpoint] = state
 	delete(e.unreadable, endpoint)
+	return nil
+}
+
+// unread has a device read again on a tick. One never read counts as
+// unavailable until then, so that "nobody there" still works; a state read
+// earlier stands, though it may be stale.
+func (e *Engine) unread(endpoint string) {
+	if _, ok := e.devices[endpoint]; !ok {
+		e.devices[endpoint] = DeviceUnavailable
+	}
+	e.unreadable[endpoint] = true
 }
 
 func (e *Engine) queueByKey(tenant int, key string) (Config, bool) {

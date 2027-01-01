@@ -32,6 +32,8 @@ type Telephony interface {
 	Connect(ctx context.Context, caller, member string) error
 	Continue(ctx context.Context, channel string, to Target, vars map[string]string) error
 	PullBack(ctx context.Context, channelName string, to Target) error
+	// CanPullBack reports, without waiting, whether PullBack can work now.
+	CanPullBack() bool
 	// Watch subscribes to a channel so that its events arrive outside Stasis.
 	Watch(ctx context.Context, channel string) error
 	// Play returns when playback has finished.

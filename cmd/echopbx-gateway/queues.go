@@ -24,7 +24,7 @@ func startQueues(ctx context.Context, cfg *config.Config, ariClient *ari.Client,
 		return nil, func() {}
 	}
 	if cfg.AMI.Address == "" {
-		log.Warn("AMI is not configured: a queue member who answers while the caller is in an event branch is hung up")
+		log.Warn("AMI is not configured: queue members are not offered callers who are in an event branch")
 	}
 	adapter := queueasterisk.New(ariClient, amiClient)
 	engine = queue.NewEngine(adapter, repo, queueroutes.New(repo), time.Now)

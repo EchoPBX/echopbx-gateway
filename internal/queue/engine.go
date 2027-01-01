@@ -350,7 +350,7 @@ func (e *Engine) enter(ch Channel, tenant int, queueID, flowID, nodeID string, p
 			return
 		}
 	}
-	e.refreshDevices(queueID)
+	e.readNewDevices(queueID)
 	if !Staffed(e.world(), queueID) {
 		e.reject(c, OutcomeNobody, c.exits.Nobody)
 		return
@@ -820,7 +820,8 @@ func (e *Engine) legEnded(l *leg) {
 }
 
 func (e *Engine) delay(extensionID, queueID string) {
-	e.retryAfter[extensionID] = e.now().Add(time.Duration(e.queues[queueID].RetrySeconds) * time.Second)
+	// At least a second: a phone that rejects at once would be rung without end.
+	e.retryAfter[extensionID] = e.now().Add(time.Duration(max(e.queues[queueID].RetrySeconds, 1)) * time.Second)
 }
 
 // cancelLegs hangs up ringing legs; a cancelled leg is not a missed call.
@@ -866,10 +867,19 @@ func (e *Engine) world() World {
 }
 
 func (e *Engine) dispatch() {
+	// A caller in a branch is only offered if it can be fetched back: otherwise
+	// whoever answers is hung up.
+	stranded := map[string]bool{}
+	if !e.tel.CanPullBack() {
+		for id, c := range e.turns {
+			stranded[id] = c.State == TurnBranch
+		}
+		e.cancelLegs(func(l *leg) bool { return stranded[l.turnID] })
+	}
 	w := e.world()
 	w.Turns = slices.DeleteFunc(w.Turns, func(t Turn) bool {
 		c := e.turns[t.ID]
-		return c.left || c.noOffer || c.talked || c.unsure
+		return c.left || c.noOffer || c.talked || c.unsure || stranded[t.ID]
 	})
 	for _, o := range Dispatch(w) {
 		c := e.turns[o.TurnID]

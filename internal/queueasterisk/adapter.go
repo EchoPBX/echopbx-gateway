@@ -180,6 +180,8 @@ func (a *Adapter) PullBack(ctx context.Context, channelName string, to queue.Tar
 	return a.ami.Redirect(ctx, channelName, to.Context, to.Exten)
 }
 
+func (a *Adapter) CanPullBack() bool { return a.ami.Connected() }
+
 func (a *Adapter) Watch(ctx context.Context, channel string) error {
 	return a.ari.Subscribe(ctx, "channel:"+channel)
 }

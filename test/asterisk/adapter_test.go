@@ -52,6 +52,7 @@ func startAdapter(t *testing.T, l *lab) *rig {
 		wg.Wait()
 	})
 	waitFor(t, r, 0, "Connected", func(queue.Connected) bool { return true })
+	eventually(t, "the AMI login", amiClient.Connected) // PullBack does not wait for it
 	return r
 }
 
