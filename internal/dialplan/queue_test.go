@@ -143,8 +143,9 @@ func TestUnconnectedExitsInsideABranchReturnToWaiting(t *testing.T) {
 		if !strings.Contains(body, jump("qback")) {
 			t.Errorf("%s does not go back to waiting: %s", node.Type, body)
 		}
-		// A call block still ends a call it may not place or that was answered.
-		if node.Type != "call" && strings.Contains(body, jump("hangup")) {
+		// Only a call that was placed and answered is over.
+		rest := strings.Replace(body, `GotoIf($["${DIALSTATUS}" = "ANSWER"]?`+jump("hangup")+`)`, "", 1)
+		if strings.Contains(rest, jump("hangup")) || strings.Contains(rest, "Hangup()") {
 			t.Errorf("%s hangs up a waiting caller: %s", node.Type, body)
 		}
 	}
@@ -159,6 +160,27 @@ func TestBackIsAJumpToTheReturn(t *testing.T) {
 	}
 	if _, ok := got["f7n3"]; ok {
 		t.Error("a back block has rows of its own")
+	}
+}
+
+func TestARefusedCallInABranchGoesBackToWaiting(t *testing.T) {
+	call := FlowNode{ID: "call", Type: "call", Line: "0a1b2c3d-0000-4000-8000-000000000001", Number: "600", Seconds: 20}
+	line := Outside{Carriers: map[string]bool{call.Line: true}, Callers: []string{"echopbx_t002_2001"}}
+	got, err := CompileFlow(2, 7, flowOf([]FlowNode{queueBlock(60), call}, FlowEdge{From: "q", Out: "after:60", To: "call"}),
+		allSoftphones, line, testQueues)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := VerifyFlowRows(flows2, got); err != nil {
+		t.Fatal(err)
+	}
+	want := `GotoIf($[${LEN(${BLINDTRANSFER})} > 0]?` + jump("qback") + `) ` +
+		`GotoIf($["${CHANNEL(endpoint)}" = "echopbx_t002_2001"]?` + flows2 + `,f7n2,6) ` +
+		`Goto(` + jump("qback") + `) ` +
+		`Dial(PJSIP/600@` + CarrierEndpoint(call.Line) + `,20,i) ` +
+		`GotoIf($["${DIALSTATUS}" = "ANSWER"]?` + jump("hangup") + `) Goto(` + jump("qback") + `)`
+	if b := blockBody(t, got, "f7n2"); b != want {
+		t.Errorf("got  %s\nwant %s", b, want)
 	}
 }
 
@@ -203,14 +225,20 @@ func TestAfterLeaveThePathIsOrdinaryAgain(t *testing.T) {
 		FlowEdge{From: "q", Out: "after:60", To: "l"}, FlowEdge{From: "l", Out: "next", To: "q2"},
 		FlowEdge{From: "q2", Out: "full", To: "p"})
 	got := compileQueues(t, graph)
-	if b := blockBody(t, got, "f7n2"); b != "Stasis(echopbx,leave,7,f7n2) Goto("+jump("f7n3")+")" {
+	// While the gateway is away the turn cannot be given up, so the caller hears
+	// music and it is tried again, without counting another hop.
+	leave := func(next string) string {
+		return `Stasis(echopbx,leave,7,f7n2) GotoIf($["${STASISSTATUS}" = "FAILED"]?6) Goto(` + jump(next) +
+			`) MusicOnHold(default,5) Goto(` + flows2 + `,f7n2,3)`
+	}
+	if b := blockBody(t, got, "f7n2"); b != leave("f7n3") {
 		t.Errorf("leave: %s", b)
 	}
 	if b := blockBody(t, got, "f7n4"); b != "Answer() Playback(bye) Hangup()" {
 		t.Errorf("after leave: %s", b)
 	}
 	graph.Edges = graph.Edges[:2]
-	if b := blockBody(t, compileQueues(t, graph), "f7n2"); b != "Stasis(echopbx,leave,7,f7n2) Goto("+jump("hangup")+")" {
+	if b := blockBody(t, compileQueues(t, graph), "f7n2"); b != leave("hangup") {
 		t.Errorf("unconnected leave: %s", b)
 	}
 }

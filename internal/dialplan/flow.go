@@ -393,8 +393,14 @@ func CompileFlow(tenantNumber, key int, graph FlowGraph, devices Devices, outsid
 			add("Goto", exit("unavailable"))
 			maps.Copy(out, BackRows(queues.App))
 		case "leave":
+			again := len(apps) + 1
 			add("Stasis", fmt.Sprintf("%s,leave,%d,%s", queues.App, key, name[node.ID]))
+			// With the gateway away the turn is still open, and going on would let
+			// it pull the caller back later: wait with music and try again.
+			add("GotoIf", fmt.Sprintf(`$["${STASISSTATUS}" = "FAILED"]?%d`, again+3))
 			add("Goto", exit("next"))
+			add("MusicOnHold", "default,5")
+			add("Goto", at(again))
 		case "ask":
 			add("Answer", "")
 			add("Wait", "1")
@@ -439,7 +445,12 @@ func CompileFlow(tenantNumber, key int, graph FlowGraph, devices Devices, outsid
 			}
 			// As for outside calls dialled from a phone: a transfer could bring
 			// anyone's call here, so the channel's own endpoint is checked.
-			add("GotoIf", "$[${LEN(${BLINDTRANSFER})} > 0]?"+label(flowHangup))
+			// A refused caller who still has a turn goes back to waiting.
+			refused := label(flowHangup)
+			if inside[node.ID] {
+				refused = label(queueBack)
+			}
+			add("GotoIf", "$[${LEN(${BLINDTRANSFER})} > 0]?"+refused)
 			start := len(apps) + len(outside.Callers) + 2
 			for _, caller := range outside.Callers {
 				if !callerPattern.MatchString(caller) {
@@ -447,7 +458,11 @@ func CompileFlow(tenantNumber, key int, graph FlowGraph, devices Devices, outsid
 				}
 				add("GotoIf", fmt.Sprintf(`$["${CHANNEL(endpoint)}" = "%s"]?%s`, caller, at(start)))
 			}
-			add("Hangup", "")
+			if inside[node.ID] {
+				add("Goto", refused)
+			} else {
+				add("Hangup", "")
+			}
 			if node.CallerID != "" {
 				shown := placeholderPattern.ReplaceAllStringFunc(node.CallerID, func(p string) string { return stored(p[1 : len(p)-1]) })
 				add("Set", "CALLERID(num)="+shown)
@@ -504,8 +519,9 @@ var flowRows = func() map[string]*regexp.Regexp {
 		),
 		"Goto": exactly(jump, `1`),
 		"GotoIf": exactly(`\$\[(`+strings.Join(conditions, "|")+`)\]\?`+jump,
-			// Within one extension: qback's retry and a phone code's refusal.
-			`\$\["\$\{STASISSTATUS\}" = "FAILED"\]\?4`, `\$\[\$\{LEN\(\$\{BLINDTRANSFER\}\)\} > 0\]\?4`),
+			// Within one extension: the retries of qback and of a leave block, and a
+			// phone code's refusal.
+			`\$\["\$\{STASISSTATUS\}" = "FAILED"\]\?(4|6)`, `\$\[\$\{LEN\(\$\{BLINDTRANSFER\}\)\} > 0\]\?4`),
 		"Stasis": exactly(app+`,(queue|leave),`+block, app+`,direct,[0-9]{1,9}`, app+`,back`,
 			app+`,member,(join|leave|pause),[0-9]{1,9}`),
 		"MusicOnHold": exactly(`default,5`),
