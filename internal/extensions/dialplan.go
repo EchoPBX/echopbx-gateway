@@ -114,7 +114,7 @@ func (r *Repository) DeleteDialplanContext(ctx context.Context, tenantID, name s
 // context of each tenant after the first whether or not it has routes yet, and
 // the inbound context of every tenant that has a PSTN gateway line.
 func (r *Repository) AsteriskContextNames(ctx context.Context) ([]string, error) {
-	rows, err := r.db.QueryContext(ctx, `SELECT name FROM dialplan_contexts UNION SELECT 'echopbx-t' || lpad(number::text,3,'0') || '-internal' FROM tenants WHERE number>1 UNION SELECT 'echopbx-t' || lpad(t.number::text,3,'0') || '-inbound' FROM tenants t WHERE EXISTS (SELECT 1 FROM sip_trunks s WHERE s.tenant_id=t.id AND s.provider='pstn') UNION SELECT 'echopbx-t' || lpad(t.number::text,3,'0') || '-flows' FROM tenants t WHERE EXISTS (SELECT 1 FROM call_flows f WHERE f.tenant_id=t.id) ORDER BY 1`)
+	rows, err := r.db.QueryContext(ctx, `SELECT name FROM dialplan_contexts UNION SELECT 'echopbx-t' || lpad(number::text,3,'0') || '-internal' FROM tenants WHERE number>1 UNION SELECT 'echopbx-t' || lpad(t.number::text,3,'0') || '-inbound' FROM tenants t WHERE EXISTS (SELECT 1 FROM sip_trunks s WHERE s.tenant_id=t.id AND s.provider='pstn') UNION SELECT 'echopbx-t' || lpad(t.number::text,3,'0') || '-flows' FROM tenants t WHERE EXISTS (SELECT 1 FROM call_flows f WHERE f.tenant_id=t.id) OR EXISTS (SELECT 1 FROM queues q WHERE q.tenant_id=t.id) ORDER BY 1`)
 	if err != nil {
 		return nil, err
 	}

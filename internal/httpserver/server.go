@@ -67,6 +67,8 @@ type Server struct {
 		HasLineAccount(context.Context, string, string, string) (bool, error)
 	}
 	dialplanReloader interface{ ReloadDialplan(context.Context) error }
+	// queueEngine is nil until the queues run.
+	queueEngine queueEngine
 	// asteriskMu serialises configuration changes that reach Asterisk, so a
 	// context sync or tenant deletion never interleaves with a publish.
 	asteriskMu       sync.Mutex
@@ -217,6 +219,13 @@ func (s *Server) routes() {
 	s.r.Post("/v1/call-flows", s.tenantRoute(s.saveFlow))
 	s.r.Put("/v1/call-flows/{flowID}", s.tenantRoute(s.saveFlow))
 	s.r.Delete("/v1/call-flows/{flowID}", s.tenantRoute(s.deleteFlow))
+	s.r.Get("/v1/queues", s.tenantRoute(s.listQueues))
+	s.r.Post("/v1/queues", s.tenantRoute(s.saveQueue))
+	s.r.Put("/v1/queues/{queueID}", s.tenantRoute(s.saveQueue))
+	s.r.Delete("/v1/queues/{queueID}", s.tenantRoute(s.deleteQueue))
+	s.r.Put("/v1/queues/{queueID}/members/{extensionID}", s.tenantRoute(s.setQueueMember))
+	s.r.Get("/v1/me/queues", s.tenantRoute(s.listMyQueues))
+	s.r.Put("/v1/me/queues/{queueID}/extensions/{extensionID}", s.tenantRoute(s.setMyQueue))
 	s.r.Get("/v1/gateways", s.tenantRoute(s.listGateways))
 	s.r.Post("/v1/gateways", s.tenantRoute(s.createGateway))
 	s.r.Put("/v1/gateways/{gatewayID}", s.tenantRoute(s.updateGateway))

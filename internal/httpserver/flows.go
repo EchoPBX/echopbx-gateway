@@ -5,20 +5,24 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"maps"
 	"net/http"
 	"regexp"
+	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/EchoPBX/echopbx-gateway/internal/asteriskrealtime"
 	"github.com/EchoPBX/echopbx-gateway/internal/dialplan"
 	"github.com/EchoPBX/echopbx-gateway/internal/extensions"
+	"github.com/EchoPBX/echopbx-gateway/internal/queue"
 	"github.com/lib/pq"
 	"go.uber.org/zap"
 )
 
 var flowNumber = regexp.MustCompile(`^[0-9]{2,12}$`)
 
-const flowNumberTaken = "that number already belongs to an extension, a route or another flow"
+const flowNumberTaken = "that number already belongs to an extension, a route, a queue or another flow"
 
 type flowView struct {
 	extensions.CallFlow
@@ -116,11 +120,26 @@ func (s *Server) saveFlow(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	queues, err := s.extensions.ListQueues(r.Context(), tenant.ID)
+	if err != nil {
+		s.writeFlowError(w, err)
+		return
+	}
+	for i, node := range flow.Graph.Nodes {
+		if node.Type != "queue" {
+			continue
+		}
+		flow.Graph.Nodes[i].Queue = strings.ToLower(node.Queue)
+		if !slices.ContainsFunc(queues, func(q queue.Config) bool { return strings.EqualFold(q.ID, node.Queue) }) {
+			http.Error(w, "that queue does not exist", http.StatusBadRequest)
+			return
+		}
+	}
 	// Outside callers must never be able to spend money through a flow.
 	if dialplan.DialsOutside(flow.Graph) && (s.refuseRungFlow(w, r, flow.Number) || previous.Number != "" && previous.Number != flow.Number && s.refuseRungFlow(w, r, previous.Number)) {
 		return
 	}
-	taken, err := s.numberTaken(r.Context(), tenant, flow.Number)
+	taken, err := s.numberTaken(r.Context(), tenant, flow.Number, "")
 	if err != nil {
 		s.writeFlowError(w, err)
 		return
@@ -223,14 +242,22 @@ func (s *Server) moveLines(ctx context.Context, tenantID, from, to string) error
 	return nil
 }
 
-// numberTaken says what already has a number, or nothing when it is free.
-func (s *Server) numberTaken(ctx context.Context, tenant extensions.Tenant, number string) (string, error) {
+// numberTaken says what already has a number, or nothing when it is free. Flows
+// are checked by their callers, and exceptQueue may keep its own number.
+func (s *Server) numberTaken(ctx context.Context, tenant extensions.Tenant, number, exceptQueue string) (string, error) {
 	endpoint, _, _, err := s.extensions.ExtensionDevices(ctx, tenant.ID, number)
 	if err != nil || endpoint != "" {
 		if err != nil {
 			return "", err
 		}
 		return "an extension’s number", nil
+	}
+	queues, err := s.extensions.ListQueues(ctx, tenant.ID)
+	if err != nil {
+		return "", err
+	}
+	if slices.ContainsFunc(queues, func(q queue.Config) bool { return q.Number == number && q.ID != exceptQueue }) {
+		return "a queue’s number", nil
 	}
 	_, err = s.extensions.GetDialplanRoute(ctx, tenant.ID, s.linePhoneContext(tenant), number)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -248,9 +275,13 @@ func isFlowJump(app, data string) bool {
 	return app == "Goto" && dialplan.IsFlowContext(context)
 }
 
-// writeFlows brings Asterisk in line with a tenant's flows: the blocks in its
-// flow context and a jump from each flow's number in the phone context. The
-// caller holds asteriskMu.
+// phoneCodes are the codes that join, leave and pause a queue from a phone, by
+// the start of the extension each leads to.
+var phoneCodes = map[string]string{"j": "*0*1*", "l": "*0*2*", "p": "*0*3*"}
+
+// writeFlows brings Asterisk in line with a tenant's flows and queues: the
+// blocks and queue extensions in its flow context, and jumps to them from the
+// numbers and phone codes in the phone context. The caller holds asteriskMu.
 func (s *Server) writeFlows(ctx context.Context, tenant extensions.Tenant) error {
 	if !s.declaresContexts() {
 		return nil
@@ -262,6 +293,11 @@ func (s *Server) writeFlows(ctx context.Context, tenant extensions.Tenant) error
 	if err != nil {
 		return err
 	}
+	queues, err := s.extensions.ListQueues(ctx, tenant.ID)
+	if err != nil {
+		return err
+	}
+	refs := dialplan.QueueRefs{App: s.cfg.ARI.App, Keys: map[string]int{}}
 	rows := map[string][]dialplan.Application{}
 	wanted := map[string]string{}
 	var failed []error
@@ -274,17 +310,25 @@ func (s *Server) writeFlows(ctx context.Context, tenant extensions.Tenant) error
 			return err
 		}
 	}
+	for _, q := range queues {
+		refs.Keys[q.ID] = q.Key
+		maps.Copy(rows, dialplan.QueueRows(refs.App, q.Key))
+		maps.Copy(rows, dialplan.BackRows(refs.App))
+		context, key := dialplan.FlowContext(tenant.Number), strconv.Itoa(q.Key)
+		wanted[q.Number] = context + ",q" + key + ",1"
+		for prefix, code := range phoneCodes {
+			wanted[code+q.Number] = context + "," + prefix + key + ",1"
+		}
+	}
 	for _, flow := range flows {
 		compiled, err := dialplan.CompileFlow(tenant.Number, flow.Key, flow.Graph, func(number string) (string, bool, bool, error) {
 			return s.extensions.ExtensionDevices(ctx, tenant.ID, number)
-		}, outside, dialplan.QueueRefs{})
+		}, outside, refs)
 		if err != nil {
 			failed = append(failed, err)
 			continue
 		}
-		for exten, apps := range compiled {
-			rows[exten] = apps
-		}
+		maps.Copy(rows, compiled)
 		wanted[flow.Number] = dialplan.FlowJump(tenant.Number, flow.Key)
 	}
 	if err := s.realtimeProjector.ReplaceFlows(ctx, dialplan.FlowContext(tenant.Number), rows); err != nil {

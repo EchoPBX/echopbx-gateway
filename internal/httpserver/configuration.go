@@ -72,6 +72,13 @@ func (s *Server) createExtension(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "a call flow has that number", http.StatusConflict)
 		return
 	}
+	if found, err := s.queueByNumber(r.Context(), tenant.ID, input.Number); err != nil {
+		s.writeQueueError(w, err)
+		return
+	} else if found {
+		http.Error(w, "a queue has that number", http.StatusConflict)
+		return
+	}
 	extension, err := s.extensions.CreateExtension(r.Context(), tenant.ID, input.Number, input.Name, ciphertext)
 	if err != nil {
 		var pqErr *pq.Error
@@ -211,6 +218,8 @@ func (s *Server) deleteExtension(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "unable to delete extension", http.StatusInternalServerError)
 		return
 	}
+	// Runs after the lock is released.
+	defer s.reloadQueues(r.Context())
 	s.asteriskMu.Lock()
 	defer s.asteriskMu.Unlock()
 	state, err := s.extensions.ProvisioningState(r.Context(), tenant.ID, extensionID)

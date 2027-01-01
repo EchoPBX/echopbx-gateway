@@ -245,6 +245,13 @@ func (s *Server) saveDialplanRoute(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "a call flow has that number", http.StatusConflict)
 			return
 		}
+		if found, err := s.queueByNumber(r.Context(), tenant.ID, extension); err != nil {
+			s.writeDialplanError(w, err)
+			return
+		} else if found {
+			http.Error(w, "a queue has that number", http.StatusConflict)
+			return
+		}
 	}
 	line, rung, err := s.lineRinging(r.Context(), tenant, contextName, extension)
 	if err != nil {

@@ -152,6 +152,8 @@ func (s *Server) updateExtension(w http.ResponseWriter, r *http.Request) {
 		change.ExternalCiphertext = ciphertext
 	}
 	tenant := requestTenant(r).Tenant
+	// The devices a queue rings change with these. Runs after the lock is released.
+	defer s.reloadQueues(r.Context())
 	s.asteriskMu.Lock()
 	defer s.asteriskMu.Unlock()
 	extension, err := s.extensions.UpdateExtension(r.Context(), tenant.ID, extensionID, change)

@@ -91,6 +91,8 @@ func (s *Server) renameTenant(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) deleteTenant(w http.ResponseWriter, r *http.Request) {
+	// Its waiting callers must be let go. Runs after the lock is released.
+	defer s.reloadQueues(r.Context())
 	s.asteriskMu.Lock()
 	defer s.asteriskMu.Unlock()
 	id := chi.URLParam(r, "tenantID")
