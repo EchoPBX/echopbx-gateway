@@ -40,12 +40,13 @@ type call struct {
 	talked bool // the branch connected the caller while being pulled back
 	silent bool // music could not be started
 
-	memberChannel string // connected
-	memberMissing bool   // not listed by the last sweep
-	left          bool   // the caller left the application unasked, or was transferred
-	noOffer       bool   // could not be pulled back; wait for it to return
-	check         bool   // still to be matched against Asterisk
-	unsure        bool   // may be talking unnoticed: not rung, timed or judged
+	memberChannel string    // connected
+	memberMissing bool      // not listed by the last sweep
+	left          bool      // the caller left the application unasked, or was transferred
+	noOffer       bool      // could not be pulled back; wait for it to return
+	check         bool      // still to be matched against Asterisk
+	unsure        bool      // may be talking unnoticed: not rung, timed or judged
+	unsureUntil   time.Time // when a reconnect's unsure is given up; zero if none
 }
 
 // leg is one ringing (or held) call to a member's endpoint.
@@ -102,6 +103,9 @@ type Engine struct {
 	playing    map[string]bool // channels hearing the answer to a phone code
 	strays     map[string]bool // callers without a turn, found by a restore
 	strayAt    time.Time
+
+	devicesDue bool      // devices are to be read again after a reconnect
+	devicesAt  time.Time // when devices were last read while the database was down
 }
 
 // NewEngine makes an engine; nothing happens until Run.
@@ -398,7 +402,7 @@ func (e *Engine) back(ch Channel) {
 // returned handles a caller coming out of a branch.
 func (e *Engine) returned(c *call, ch Channel) {
 	c.left, c.noOffer, c.talked = false, false, false
-	c.check, c.unsure = false, false
+	c.check, c.unsure, c.unsureUntil = false, false, time.Time{}
 	c.ChannelName = ch.Name
 	if c.State == TurnConnected {
 		// Taken out of the bridge, by a redirect of ours that came late: put
@@ -971,6 +975,7 @@ func (e *Engine) save(c *call) error {
 // ---- time and rules ----
 
 func (e *Engine) tick() {
+	e.giveUpUnsure()
 	switch {
 	case e.pending:
 		e.restore()

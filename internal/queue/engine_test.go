@@ -40,6 +40,7 @@ type fakePBX struct {
 	ringErr, connectErr, pullErr, channelsErr, peerErr, continueErr, deviceErr, musicErr, hangupErr error
 	peerErrFor                                                                                      map[string]error
 	continueFails                                                                                   int // this many Continue calls fail first
+	deviceReads                                                                                     int // DeviceState calls
 }
 
 func (f *fakePBX) add(format string, args ...any) {
@@ -143,6 +144,7 @@ func (f *fakePBX) Peer(_ context.Context, ch string) (string, error) {
 func (f *fakePBX) DeviceState(_ context.Context, ep string) (DeviceState, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.deviceReads++
 	if f.deviceErr != nil {
 		return "", f.deviceErr
 	}
@@ -1575,4 +1577,59 @@ func TestDeviceStatesAreReadAgainEvenWhenTheQueuesCannotBe(t *testing.T) {
 	h.store.do(func() { h.store.queuesErr = errors.New("db down") })
 	h.post(Connected{})
 	h.want("ring ep2001", 1)
+}
+
+// unsure reports the unsure flag of the turn on a channel, read on the
+// engine's goroutine.
+func (h *harness) unsure(channel string) bool {
+	h.t.Helper()
+	var u bool
+	if err := h.e.do(context.Background(), func() {
+		c := h.e.turnOf(channel)
+		if c == nil {
+			h.t.Errorf("no turn on %s", channel)
+			return
+		}
+		u = c.unsure
+	}); err != nil {
+		h.t.Fatalf("engine did not answer: %v", err)
+	}
+	return u
+}
+
+func TestAHeldTurnIsServedAgainAfterThirtySecondsOfUnreadPeers(t *testing.T) {
+	h := newHarness(t, after(60), member("2001"))
+	h.enter("c1")
+	h.tick(60 * time.Second)
+	h.wantTurn("c1", TurnBranch, "")
+	h.pbx.do(func() { h.pbx.peerErr = errors.New("ari down") })
+	h.restart()
+	if !h.unsure("c1") {
+		t.Fatal("a turn in a branch is unsure after a reconnect")
+	}
+	h.tick(29 * time.Second)
+	if !h.unsure("c1") {
+		t.Fatal("unsure before thirty seconds")
+	}
+	h.tick(time.Second)
+	if h.unsure("c1") {
+		t.Fatal("still unsure thirty seconds after the reconnect")
+	}
+}
+
+func TestDevicesAreNotReReadOnEveryTickWhileTheDatabaseIsDown(t *testing.T) {
+	h := newHarness(t, nil, member("2001"))
+	h.enter("c1")
+	h.store.do(func() { h.store.queuesErr = errors.New("db down") })
+	h.post(Connected{})
+	var afterReconnect int
+	h.pbx.do(func() { afterReconnect = h.pbx.deviceReads })
+	for range 10 {
+		h.tick(time.Second)
+	}
+	h.pbx.do(func() {
+		if h.pbx.deviceReads != afterReconnect {
+			t.Fatalf("devices read %d times on ticks, want 0", h.pbx.deviceReads-afterReconnect)
+		}
+	})
 }

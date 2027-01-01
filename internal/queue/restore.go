@@ -9,7 +9,13 @@ import (
 	"go.uber.org/zap"
 )
 
-const sweepEvery = 10 * time.Second
+const (
+	sweepEvery = 10 * time.Second
+	// unsureWait bounds how long a turn held after a reconnect stays unsure.
+	unsureWait = 30 * time.Second
+	// deviceRetry is how soon devices are read again while some cannot be read.
+	deviceRetry = 30 * time.Second
+)
 
 // ---- queues and members ----
 
@@ -156,9 +162,12 @@ func (e *Engine) reconnected() {
 		c.check = true
 		// Waiting callers are still served meanwhile. In or out of a branch,
 		// one may have been connected while nothing was being heard.
-		c.unsure = c.unsure || c.State == TurnBranch || c.State == TurnConnecting
+		if c.State == TurnBranch || c.State == TurnConnecting {
+			c.unsure, c.unsureUntil = true, e.now().Add(unsureWait)
+		}
 	}
 	e.pending = true
+	e.devicesDue = true
 	e.restore()
 }
 
@@ -169,15 +178,14 @@ func (e *Engine) restore() {
 	if err := e.readQueues(); err != nil {
 		e.log.Error("restore queues", zap.Error(err))
 		// Changes made while disconnected are never sent.
-		for queueID := range e.members {
-			e.refreshDevices(queueID)
-		}
+		e.refreshDevicesWhileDown()
 		return
 	}
 	// One queue's members must not hold up the others.
 	if err := e.readMembers(); err != nil {
 		e.log.Error("restore queue members", zap.Error(err))
 	}
+	e.devicesDue = false
 	ctx, cancel := e.callContext()
 	open, err := e.store.OpenTurns(ctx)
 	cancel()
@@ -194,7 +202,7 @@ func (e *Engine) restore() {
 		if _, known := e.turns[t.ID]; known || e.unsaved[t.ID].State == TurnEnded || t.State == TurnEnded {
 			continue
 		}
-		c := &call{Turn: t, check: true, unsure: true} // read, not yet seen
+		c := &call{Turn: t, check: true, unsure: true, unsureUntil: e.now().Add(unsureWait)} // read, not yet seen
 		if e.turnOf(t.ChannelID) != nil {
 			c.State, c.Outcome = TurnEnded, OutcomeLost
 			_ = e.save(c)
@@ -208,6 +216,27 @@ func (e *Engine) restore() {
 	e.unpark(channels)
 	e.hangUpOrphans(channels)
 	e.findStrays(channels)
+}
+
+// refreshDevicesWhileDown reads the devices of known members once per
+// reconnect, and again every deviceRetry while some could not be read.
+func (e *Engine) refreshDevicesWhileDown() {
+	if !e.devicesDue && (len(e.unreadable) == 0 || e.now().Sub(e.devicesAt) < deviceRetry) {
+		return
+	}
+	for queueID := range e.members {
+		e.refreshDevices(queueID)
+	}
+	e.devicesDue, e.devicesAt = false, e.now()
+}
+
+// giveUpUnsure serves turns held after a reconnect once unsureWait has passed.
+func (e *Engine) giveUpUnsure() {
+	for _, c := range e.turns {
+		if c.unsure && !c.unsureUntil.IsZero() && !e.now().Before(c.unsureUntil) {
+			c.unsure, c.unsureUntil = false, time.Time{}
+		}
+	}
 }
 
 func (e *Engine) unmatched() bool {
@@ -237,7 +266,7 @@ func (e *Engine) match(channels map[string]Channel) {
 			e.log.Error("match turn", zap.String("turn", c.ID), zap.Error(err))
 			continue
 		}
-		c.check, c.unsure = false, false
+		c.check, c.unsure, c.unsureUntil = false, false, time.Time{}
 	}
 }
 
