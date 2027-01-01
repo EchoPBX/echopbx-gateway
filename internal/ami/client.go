@@ -34,19 +34,36 @@ type Client struct {
 	write sync.Mutex // one action on the wire at a time
 
 	mu      sync.Mutex
-	conn    net.Conn                // nil until logged in
-	ready   chan struct{}           // closed while conn is set
-	pending map[string]chan message // by ActionID; closed if the connection drops
+	conn    net.Conn            // nil until logged in
+	ready   chan struct{}       // closed while conn is set
+	pending map[string]*pending // by ActionID
 	seq     uint64
+	handler func(map[string]string)
+	events  chan message // waiting for the handler
+}
+
+// pending is an action waiting for its answer.
+type pending struct {
+	answer  chan []message // one send; closed if the connection drops
+	listing bool           // the answer is a list, still arriving
+	list    []message
 }
 
 func New(addr, user, secret string, log *zap.Logger) *Client {
 	return &Client{addr: addr, user: user, secret: secret, log: log,
-		ready: make(chan struct{}), pending: map[string]chan message{}}
+		ready: make(chan struct{}), pending: map[string]*pending{},
+		events: make(chan message, eventBacklog)}
 }
 
 // Run connects, and reconnects, until ctx ends. It must be called once.
 func (c *Client) Run(ctx context.Context) {
+	var dispatch sync.WaitGroup
+	defer dispatch.Wait()
+	dispatch.Add(1)
+	go func() {
+		defer dispatch.Done()
+		c.dispatch(ctx)
+	}()
 	for ctx.Err() == nil {
 		if err := c.serve(ctx); err != nil && ctx.Err() == nil {
 			c.log.Warn("AMI", zap.Error(err))
@@ -96,14 +113,23 @@ func (c *Client) login(conn net.Conn, r *bufio.Reader) error {
 	if _, err := r.ReadString('\n'); err != nil { // banner
 		return fmt.Errorf("read banner: %w", err)
 	}
+	events := "off"
+	c.mu.Lock()
+	if c.handler != nil {
+		events = "security"
+	}
+	c.mu.Unlock()
 	if _, err := io.WriteString(conn, "Action: Login\r\nActionID: login\r\nUsername: "+c.user+
-		"\r\nSecret: "+c.secret+"\r\nEvents: off\r\n\r\n"); err != nil {
+		"\r\nSecret: "+c.secret+"\r\nEvents: "+events+"\r\n\r\n"); err != nil {
 		return fmt.Errorf("send login: %w", err)
 	}
 	for {
 		msg, err := readMessage(r)
 		if err != nil {
 			return fmt.Errorf("read login answer: %w", err)
+		}
+		if msg["Event"] != "" {
+			continue // an event may arrive first, and have its own "Response"
 		}
 		switch msg["Response"] {
 		case "":
@@ -116,16 +142,45 @@ func (c *Client) login(conn net.Conn, r *bufio.Reader) error {
 	}
 }
 
-// deliver hands an answer to whoever sent the action. Anything else is dropped.
+// deliver hands an answer to whoever sent the action, and events to the
+// handler. It never waits.
 func (c *Client) deliver(msg message) {
-	if msg["Response"] == "" {
-		return
-	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if ch, ok := c.pending[msg["ActionID"]]; ok {
-		delete(c.pending, msg["ActionID"])
-		ch <- msg // buffered
+	id := msg["ActionID"]
+	p := c.pending[id]
+	// Event first: a security event's "Response" header is a digest.
+	if msg["Event"] == "" {
+		if msg["Response"] == "" || p == nil {
+			return
+		}
+		if msg["Response"] == "Success" && strings.EqualFold(msg["EventList"], "start") {
+			p.listing = true
+			return
+		}
+		delete(c.pending, id)
+		p.answer <- []message{msg} // buffered
+		return
+	}
+	if p != nil && p.listing {
+		switch {
+		case strings.EqualFold(msg["EventList"], "complete"):
+			delete(c.pending, id)
+			p.answer <- p.list
+		case len(p.list) < maxList:
+			p.list = append(p.list, msg)
+		}
+		return
+	}
+	if c.handler == nil {
+		return
+	}
+	for _, secret := range digests {
+		delete(msg, secret)
+	}
+	select {
+	case c.events <- msg:
+	default: // the handler is behind, as in a flood of bad logins: drop it
 	}
 }
 
@@ -134,9 +189,9 @@ func (c *Client) disconnected() {
 	defer c.mu.Unlock()
 	c.conn = nil
 	c.ready = make(chan struct{})
-	for id, ch := range c.pending {
+	for id, p := range c.pending {
 		delete(c.pending, id)
-		close(ch)
+		close(p.answer)
 	}
 }
 
@@ -147,19 +202,20 @@ func (c *Client) Redirect(ctx context.Context, channel, dialplanContext, exten s
 			return errors.New("AMI Redirect: empty value or line break")
 		}
 	}
-	answer, err := c.action(ctx, "Redirect", "Channel", channel, "Context", dialplanContext, "Exten", exten, "Priority", "1")
+	answers, err := c.send(ctx, "Redirect", "Channel", channel, "Context", dialplanContext, "Exten", exten, "Priority", "1")
 	if err != nil {
 		return fmt.Errorf("AMI Redirect: %w", err)
 	}
-	if answer["Response"] != "Success" {
+	if answer := answers[0]; answer["Response"] != "Success" {
 		return fmt.Errorf("AMI Redirect refused: %s", answer["Message"])
 	}
 	return nil
 }
 
-// action sends one action, waiting for a connection if there is none, and
-// returns its answer. The caller has checked the fields for line breaks.
-func (c *Client) action(ctx context.Context, name string, fields ...string) (message, error) {
+// send sends one action, waiting for a connection if there is none, and
+// returns its answer: one block, or the entries of a list. The caller has
+// checked the fields for line breaks.
+func (c *Client) send(ctx context.Context, name string, fields ...string) ([]message, error) {
 	conn, id, answers, err := c.register(ctx)
 	if err != nil {
 		return nil, err
@@ -181,11 +237,11 @@ func (c *Client) action(ctx context.Context, name string, fields ...string) (mes
 		return nil, errDisconnected
 	}
 	select {
-	case msg, ok := <-answers:
+	case msgs, ok := <-answers:
 		if !ok {
 			return nil, errDisconnected
 		}
-		return msg, nil
+		return msgs, nil
 	case <-ctx.Done():
 		c.mu.Lock()
 		delete(c.pending, id)
@@ -198,14 +254,14 @@ func (c *Client) action(ctx context.Context, name string, fields ...string) (mes
 	}
 }
 
-func (c *Client) register(ctx context.Context) (net.Conn, string, chan message, error) {
+func (c *Client) register(ctx context.Context) (net.Conn, string, chan []message, error) {
 	for {
 		c.mu.Lock()
 		if conn := c.conn; conn != nil {
 			c.seq++
 			id := "echopbx-" + strconv.FormatUint(c.seq, 10)
-			answers := make(chan message, 1)
-			c.pending[id] = answers
+			answers := make(chan []message, 1)
+			c.pending[id] = &pending{answer: answers}
 			c.mu.Unlock()
 			return conn, id, answers, nil
 		}
