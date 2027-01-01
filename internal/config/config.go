@@ -77,6 +77,13 @@ type Config struct {
 		Password string `yaml:"password"`
 		Fake     bool   `yaml:"fake_ari"`
 	} `yaml:"ari"`
+	// AMI is only used to pull a queued caller back out of a flow block. All
+	// three or none.
+	AMI struct {
+		Address  string `yaml:"address"` // host:port
+		Username string `yaml:"username"`
+		Password string `yaml:"password"`
+	} `yaml:"ami"`
 	Softphone struct {
 		WebSocketURL             string                   `yaml:"websocket_url"`
 		SIPDomain                string                   `yaml:"sip_domain"`
@@ -157,6 +164,15 @@ func Load(path string) (*Config, error) {
 	}
 	if v := os.Getenv("ASTERISK_ARI_APP"); v != "" {
 		c.ARI.App = v
+	}
+	if v := os.Getenv("ASTERISK_AMI_ADDRESS"); v != "" {
+		c.AMI.Address = v
+	}
+	if v := os.Getenv("ASTERISK_AMI_USERNAME"); v != "" {
+		c.AMI.Username = v
+	}
+	if v := os.Getenv("ASTERISK_AMI_PASSWORD"); v != "" {
+		c.AMI.Password = v
 	}
 	if v := os.Getenv("ASTERISK_SIP_WS_UPSTREAM_URL"); v != "" {
 		c.Asterisk.SIPWebSocketURL = v
@@ -366,6 +382,14 @@ func Load(path string) (*Config, error) {
 		}
 		if c.ARI.Username == "" || c.ARI.Password == "" {
 			return nil, fmt.Errorf("ARI username and password are required when ARI URL is configured")
+		}
+	}
+	if ami := c.AMI; ami.Address != "" || ami.Username != "" || ami.Password != "" {
+		if ami.Address == "" || ami.Username == "" || ami.Password == "" {
+			return nil, fmt.Errorf("AMI address, username, and password must all be configured")
+		}
+		if _, port, err := net.SplitHostPort(ami.Address); err != nil || port == "" {
+			return nil, fmt.Errorf("ASTERISK_AMI_ADDRESS must be host:port")
 		}
 	}
 	dbConfigured := c.Database.Host != "" || c.Database.Name != "" || c.Database.User != "" || c.Database.Password != ""

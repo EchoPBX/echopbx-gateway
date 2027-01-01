@@ -6,8 +6,11 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/EchoPBX/echopbx-gateway/internal/config"
+	"github.com/EchoPBX/echopbx-gateway/internal/events"
+	"github.com/gorilla/websocket"
 	"go.uber.org/zap"
 )
 
@@ -97,5 +100,88 @@ func TestReloadDialplanFakeModeSucceedsWithoutRequest(t *testing.T) {
 	c := newReloadTestClient(t, "", true)
 	if err := c.ReloadDialplan(context.Background()); err != nil {
 		t.Fatalf("fake ARI reload should succeed: %v", err)
+	}
+}
+
+// eventServer is an ARI event socket that sends n numbered events per
+// connection and then closes it, or holds it open.
+func eventServer(t *testing.T, n int, hold bool) *httptest.Server {
+	t.Helper()
+	done := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := (&websocket.Upgrader{}).Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		for i := 0; i < n; i++ {
+			if err := conn.WriteJSON(map[string]any{"type": "Test", "n": i}); err != nil {
+				return
+			}
+		}
+		if hold {
+			<-done
+		}
+	}))
+	t.Cleanup(func() { close(done); srv.Close() })
+	return srv
+}
+
+func runClient(t *testing.T, c *Client) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	stopped := make(chan struct{})
+	go func() { c.Run(ctx); close(stopped) }()
+	t.Cleanup(func() {
+		cancel()
+		c.Close()
+		<-stopped
+	})
+}
+
+func TestEveryEventReachesTheHandler(t *testing.T) {
+	const total = 1000
+	srv := eventServer(t, total, true)
+	bus := events.NewBus()
+	published := bus.Subscribe() // never read: the bus drops what does not fit
+	defer bus.Unsubscribe(published)
+	c := newReloadTestClient(t, srv.URL, false)
+	c.bus = bus
+	got := make(chan int, total)
+	connected := 0
+	c.OnConnect(func() { connected++ })
+	c.SetHandler(func(ev map[string]any) {
+		if connected != 1 {
+			t.Errorf("an event arrived before OnConnect")
+		}
+		time.Sleep(100 * time.Microsecond)
+		got <- int(ev["n"].(float64))
+	})
+	runClient(t, c)
+	for want := 0; want < total; want++ {
+		select {
+		case n := <-got:
+			if n != want {
+				t.Fatalf("event %d, want %d", n, want)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("only %d of %d events arrived", want, total)
+		}
+	}
+}
+
+func TestOnConnectRunsAgainAfterAReconnect(t *testing.T) {
+	srv := eventServer(t, 0, false)
+	c := newReloadTestClient(t, srv.URL, false)
+	c.bus = events.NewBus()
+	connected := make(chan struct{}, 10)
+	c.OnConnect(func() { connected <- struct{}{} })
+	runClient(t, c)
+	for i := 0; i < 2; i++ {
+		select {
+		case <-connected:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("connection %d never happened", i+1)
+		}
 	}
 }

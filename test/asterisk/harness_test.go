@@ -324,6 +324,21 @@ func (l *lab) connected(t *testing.T) bool {
 
 func (l *lab) hangupAll(t *testing.T) {
 	t.Helper()
+	// An application's bridge outlives its channels, and keeps the application
+	// listed after it disconnects.
+	defer func() {
+		var bridges []struct {
+			ID string `json:"id"`
+		}
+		l.pbx.call(t, "GET", "/bridges", nil, &bridges)
+		for _, b := range bridges {
+			req, _ := http.NewRequest("DELETE", l.pbx.base+"/ari/bridges/"+url.PathEscape(b.ID), nil)
+			req.SetBasicAuth(secret, secret)
+			if res, err := http.DefaultClient.Do(req); err == nil {
+				_ = res.Body.Close()
+			}
+		}
+	}()
 	eventually(t, "all calls to end", func() bool {
 		left := 0
 		for _, a := range []ari{l.phone, l.pbx} {

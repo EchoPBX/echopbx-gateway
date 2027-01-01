@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -342,5 +343,47 @@ func TestSIPAccountSettings(t *testing.T) {
 	t.Setenv("ASTERISK_SIP_TRANSPORT", "bad name")
 	if _, err = Load(""); err == nil {
 		t.Fatal("an invalid transport name was accepted")
+	}
+}
+
+func TestAMIIsAllOrNothing(t *testing.T) {
+	t.Setenv("ECHOPBX_ENV_FILE", "")
+	names := []string{"ASTERISK_AMI_ADDRESS", "ASTERISK_AMI_USERNAME", "ASTERISK_AMI_PASSWORD"}
+	values := []string{"192.0.2.10:5038", "echopbx", "ami-secret"}
+	for _, name := range names {
+		t.Setenv(name, "")
+	}
+	if c, err := Load(""); err != nil || c.AMI.Address != "" {
+		t.Fatalf("AMI must be optional: %v", err)
+	}
+	for set := 1; set < 7; set++ {
+		for i, name := range names {
+			value := ""
+			if set&(1<<i) != 0 {
+				value = values[i]
+			}
+			t.Setenv(name, value)
+		}
+		_, err := Load("")
+		if err == nil {
+			t.Fatalf("partial AMI settings %03b were accepted", set)
+		}
+		if strings.Contains(err.Error(), "ami-secret") {
+			t.Fatalf("error leaks the secret: %v", err)
+		}
+	}
+	for i, name := range names {
+		t.Setenv(name, values[i])
+	}
+	c, err := Load("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.AMI.Address != values[0] || c.AMI.Username != values[1] || c.AMI.Password != values[2] {
+		t.Fatal("AMI environment was not applied")
+	}
+	t.Setenv("ASTERISK_AMI_ADDRESS", "no-port")
+	if _, err := Load(""); err == nil {
+		t.Fatal("an address without a port was accepted")
 	}
 }
