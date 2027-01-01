@@ -33,7 +33,7 @@ func block(t *testing.T, got map[string][]Application, exten string) string {
 }
 
 func TestAskingForDigitsBehavesLikeTheHandWrittenMenu(t *testing.T) {
-	got, err := CompileFlow(1, 4, menu8000(), allSoftphones, outside())
+	got, err := CompileFlow(1, 4, menu8000(), allSoftphones, outside(), QueueRefs{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -77,7 +77,7 @@ func TestAskingForDigitsBehavesLikeTheHandWrittenMenu(t *testing.T) {
 }
 
 func TestNobodyAllowedToDialOutsideMeansNobodyDoes(t *testing.T) {
-	got, err := CompileFlow(1, 4, menu8000(), allSoftphones, Outside{Carriers: map[string]bool{carrierID: true}})
+	got, err := CompileFlow(1, 4, menu8000(), allSoftphones, Outside{Carriers: map[string]bool{carrierID: true}}, QueueRefs{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -104,7 +104,7 @@ func TestLoopsAndConditions(t *testing.T) {
 			{From: "again", Out: "done", To: "same"},
 		},
 	}
-	got, err := CompileFlow(1, 1, graph, allSoftphones, Outside{})
+	got, err := CompileFlow(1, 1, graph, allSoftphones, Outside{}, QueueRefs{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -148,7 +148,7 @@ func TestNewBlocksRefuseBadSettings(t *testing.T) {
 			t.Errorf("%s: accepted", name)
 		}
 	}
-	if _, err := CompileFlow(1, 4, menu8000(), allSoftphones, Outside{}); err == nil {
+	if _, err := CompileFlow(1, 4, menu8000(), allSoftphones, Outside{}, QueueRefs{}); err == nil {
 		t.Error("calls through a line this tenant does not have")
 	}
 }
@@ -172,7 +172,7 @@ func TestEachAskKeepsItsOwnVariable(t *testing.T) {
 	graph.Nodes = append(graph.Nodes, FlowNode{ID: "second", Type: "ask", Variable: "last4", Digits: 4, Tries: 1, Seconds: 5})
 	graph.Nodes[2].CallerID = "+34{prefix}00{last4}"
 	graph.Edges = []FlowEdge{{From: "start", Out: "next", To: "ask"}, {From: "ask", Out: "ok", To: "second"}, {From: "second", Out: "ok", To: "call"}}
-	got, err := CompileFlow(1, 4, graph, allSoftphones, outside())
+	got, err := CompileFlow(1, 4, graph, allSoftphones, outside(), QueueRefs{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -190,7 +190,7 @@ func TestEachAskKeepsItsOwnVariable(t *testing.T) {
 	long := strings.Repeat("a", 20)
 	graph.Nodes[1].Variable, graph.Nodes[3].Variable = long, long
 	graph.Nodes[2].CallerID = "+12345678901234567890" + strings.Repeat("{"+long+"}", 4)
-	got, err = CompileFlow(1, 4, graph, allSoftphones, outside())
+	got, err = CompileFlow(1, 4, graph, allSoftphones, outside(), QueueRefs{})
 	if err != nil {
 		t.Fatal(err)
 	}

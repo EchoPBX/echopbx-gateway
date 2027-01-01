@@ -277,7 +277,7 @@ func (s *Server) writeFlows(ctx context.Context, tenant extensions.Tenant) error
 	for _, flow := range flows {
 		compiled, err := dialplan.CompileFlow(tenant.Number, flow.Key, flow.Graph, func(number string) (string, bool, bool, error) {
 			return s.extensions.ExtensionDevices(ctx, tenant.ID, number)
-		}, outside)
+		}, outside, dialplan.QueueRefs{})
 		if err != nil {
 			failed = append(failed, err)
 			continue
