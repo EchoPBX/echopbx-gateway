@@ -39,8 +39,9 @@ type fakePBX struct {
 
 	ringErr, connectErr, pullErr, channelsErr, peerErr, continueErr, deviceErr, musicErr, hangupErr error
 	peerErrFor                                                                                      map[string]error
-	continueFails                                                                                   int // this many Continue calls fail first
-	deviceReads                                                                                     int // DeviceState calls
+	deviceErrFor                                                                                    map[string]error // per endpoint
+	continueFails                                                                                   int              // this many Continue calls fail first
+	deviceReads                                                                                     int              // DeviceState calls
 	noPullBack                                                                                      bool
 }
 
@@ -153,6 +154,9 @@ func (f *fakePBX) DeviceState(_ context.Context, ep string) (DeviceState, error)
 	f.deviceReads++
 	if f.deviceErr != nil {
 		return "", f.deviceErr
+	}
+	if err := f.deviceErrFor[ep]; err != nil {
+		return "", err
 	}
 	if s, ok := f.devices[ep]; ok {
 		return s, nil

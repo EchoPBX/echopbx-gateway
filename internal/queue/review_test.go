@@ -37,13 +37,23 @@ func TestAnArrivalReadsOnlyDevicesWithNoKnownState(t *testing.T) {
 	}
 }
 
-func TestDeviceReadsStopAtTheFirstTimeout(t *testing.T) {
+// A phone that times out does not keep the others from being read.
+func TestAnArrivalTriesEveryDeviceAfterATimeout(t *testing.T) {
+	h := newHarness(t, func(h *harness) {
+		h.pbx.deviceErrFor = map[string]error{"ep2001": context.DeadlineExceeded}
+	}, member("2001"), member("2002"))
+	h.enter("c1")
+	h.want("ring ep2002", 1)
+}
+
+// Every device is read on a reload, while a tick stops at the first timeout.
+func TestDeviceReadsOnAReloadTryEveryDevice(t *testing.T) {
 	h := newHarness(t, nil, member("2001"), member("2002"), member("2003"))
 	h.pbx.do(func() { h.pbx.deviceErr = context.DeadlineExceeded })
 	before := h.reads()
 	h.e.Reload(context.Background())
-	if got := h.reads() - before; got != 1 {
-		t.Fatalf("%d reads of a hanging Asterisk on reload, want 1", got)
+	if got := h.reads() - before; got != 3 {
+		t.Fatalf("%d reads of a hanging Asterisk on reload, want 3", got)
 	}
 	before = h.reads()
 	h.tick(time.Second)

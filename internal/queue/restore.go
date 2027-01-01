@@ -56,16 +56,11 @@ func (e *Engine) readQueues() error {
 
 func (e *Engine) readMembers() error {
 	var failed []error
-	hung := false
 	for _, q := range e.queues {
 		if err := e.loadMembers(q.ID); err != nil {
 			failed = append(failed, err)
 		}
-		if hung {
-			e.skipDevices(q.ID)
-		} else {
-			hung = e.refreshDevices(q.ID)
-		}
+		e.refreshDevices(q.ID)
 	}
 	return errors.Join(failed...)
 }
@@ -112,8 +107,8 @@ func (e *Engine) loadUnloaded() {
 	}
 }
 
-// The device reads below stop at the first timeout: a hanging Asterisk is not
-// waited for once per phone. What is skipped is read again on a later tick.
+// Every device is tried even after a timeout, so one slow phone does not make
+// the others look unavailable. Ticks still stop at a timeout (readUnreadable).
 
 // refreshDevices reads every member device of a queue, and reports a timeout.
 func (e *Engine) refreshDevices(queueID string) (hung bool) {
@@ -129,12 +124,6 @@ func (e *Engine) readNewDevices(queueID string) {
 	}))
 }
 
-func (e *Engine) skipDevices(queueID string) {
-	for _, endpoint := range e.endpoints(queueID) {
-		e.unread(endpoint)
-	}
-}
-
 func (e *Engine) endpoints(queueID string) (out []string) {
 	for _, m := range e.members[queueID] {
 		out = append(out, m.Endpoints...)
@@ -144,10 +133,8 @@ func (e *Engine) endpoints(queueID string) (out []string) {
 
 func (e *Engine) readDevices(endpoints []string) (hung bool) {
 	for _, endpoint := range endpoints {
-		if hung {
-			e.unread(endpoint)
-		} else {
-			hung = errors.Is(e.readDevice(endpoint), context.DeadlineExceeded)
+		if errors.Is(e.readDevice(endpoint), context.DeadlineExceeded) {
+			hung = true
 		}
 	}
 	return hung
