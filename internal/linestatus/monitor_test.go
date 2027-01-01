@@ -196,3 +196,18 @@ func TestNoResponseDigestIsKept(t *testing.T) {
 		}
 	}
 }
+
+func TestAScannerDoesNotEraseALinesFailures(t *testing.T) {
+	now := at
+	m := New(nil, func() time.Time { now = now.Add(time.Second); return now })
+	m.Observe(attempt("ChallengeResponseFailed", "8000000001", "10.0.0.1"))
+	for i := 0; i < maxAccounts+50; i++ {
+		m.Observe(attempt("InvalidAccountID", fmt.Sprintf("guess%d", i), "10.0.0.2"))
+	}
+	if got := failures(m, "8000000001"); len(got) != 1 {
+		t.Fatalf("the line's failure is gone: %+v", got)
+	}
+	if len(m.failed) != maxAccounts {
+		t.Fatalf("%d accounts kept", len(m.failed))
+	}
+}

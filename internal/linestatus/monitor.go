@@ -9,6 +9,7 @@ import (
 	"context"
 	"net"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -20,10 +21,14 @@ const (
 	unregistered = "unregistered"
 	unknown      = "unknown"
 
+	unknownAccount = "unknown_account" // a Failure reason
+
 	keptFailures = 10
 	// Anyone can try any account name, so the names remembered are limited.
 	maxAccounts = 1000
-	askTimeout  = 3 * time.Second // for all the lines of one Status
+	// askTimeout is how long one Status goes on asking, and also how long each
+	// action may take.
+	askTimeout = 3 * time.Second
 )
 
 // usernames that can be put into a dialplan function without changing it.
@@ -34,7 +39,7 @@ var safeUsername = regexp.MustCompile(`^[A-Za-z0-9_-]{1,128}$`)
 var reasons = map[string]string{
 	"ChallengeResponseFailed": "wrong_password",
 	"InvalidPassword":         "wrong_password",
-	"InvalidAccountID":        "unknown_account",
+	"InvalidAccountID":        unknownAccount,
 	"FailedACL":               "blocked_address",
 	"InvalidTransport":        "wrong_transport",
 }
@@ -60,8 +65,9 @@ type Failure struct {
 }
 
 type Monitor struct {
-	ami AMI
-	now func() time.Time
+	ami    AMI
+	now    func() time.Time
+	budget time.Duration // of one Status
 
 	mu     sync.Mutex
 	failed map[string][]Failure // by account, newest first
@@ -70,7 +76,7 @@ type Monitor struct {
 // New takes a nil AMI, or a nil *ami.Client, to mean that nothing can be asked.
 // Failures reach it through Observe.
 func New(a AMI, now func() time.Time) *Monitor {
-	return &Monitor{ami: a, now: now, failed: map[string][]Failure{}}
+	return &Monitor{ami: a, now: now, budget: askTimeout, failed: map[string][]Failure{}}
 }
 
 // Observe takes an AMI event and remembers it if it refused a SIP attempt. Only
@@ -83,22 +89,39 @@ func (m *Monitor) Observe(event map[string]string) {
 	failure := Failure{At: m.now(), Address: address(event["RemoteAddress"]), Reason: reason}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if _, ok := m.failed[account]; !ok && len(m.failed) >= maxAccounts {
-		m.forgetOldest()
+	if _, ok := m.failed[account]; !ok && len(m.failed) >= maxAccounts && !m.forget(reason) {
+		return
 	}
 	list := append([]Failure{failure}, m.failed[account]...)
 	m.failed[account] = list[:min(len(list), keptFailures)]
 }
 
-func (m *Monitor) forgetOldest() {
-	var oldest string
-	var at time.Time
+// forget makes room for an account refused for reason. Accounts that are only
+// unknown go first: a scanner guessing names makes any number of them, and must
+// not push out what happened to a real line. It reports false when there is none
+// and the newcomer is itself unknown.
+func (m *Monitor) forget(reason string) bool {
+	var stranger, known string
+	var strangerAt, knownAt time.Time
 	for account, list := range m.failed {
-		if oldest == "" || list[0].At.Before(at) {
-			oldest, at = account, list[0].At
+		at := list[0].At
+		if slices.ContainsFunc(list, func(f Failure) bool { return f.Reason != unknownAccount }) {
+			if known == "" || at.Before(knownAt) {
+				known, knownAt = account, at
+			}
+		} else if stranger == "" || at.Before(strangerAt) {
+			stranger, strangerAt = account, at
 		}
 	}
-	delete(m.failed, oldest)
+	switch {
+	case stranger != "":
+		delete(m.failed, stranger)
+	case reason != unknownAccount:
+		delete(m.failed, known)
+	default:
+		return false
+	}
+	return true
 }
 
 // address turns "IPV4/UDP/10.0.0.9/5060" into "10.0.0.9:5060".
@@ -112,8 +135,12 @@ func address(remote string) string {
 
 // Status answers for the usernames given, and for no others. A line Asterisk
 // cannot be asked about, or has no account for, is "unknown".
+//
+// The budget is only looked at between actions, and neither it nor ctx cuts one
+// short: ami.Client takes a deadline that passes to mean a dead connection, and
+// closes the one the queues are using.
 func (m *Monitor) Status(ctx context.Context, usernames []string) map[string]Status {
-	ctx, cancel := context.WithTimeout(ctx, askTimeout)
+	ctx, cancel := context.WithTimeout(ctx, m.budget)
 	defer cancel()
 	out := make(map[string]Status, len(usernames))
 	failing := m.ami == nil
@@ -139,10 +166,15 @@ func (m *Monitor) Status(ctx context.Context, usernames []string) map[string]Sta
 func (m *Monitor) read(ctx context.Context, username string) (Status, error) {
 	var failed error
 	get := func(variable string) string {
+		if failed == nil {
+			failed = ctx.Err()
+		}
 		if failed != nil {
 			return ""
 		}
-		answer, err := m.ami.Action(ctx, "Getvar", map[string]string{"Variable": variable})
+		own, cancel := context.WithTimeout(context.WithoutCancel(ctx), askTimeout)
+		defer cancel()
+		answer, err := m.ami.Action(own, "Getvar", map[string]string{"Variable": variable})
 		if err != nil {
 			failed = err
 			return ""
