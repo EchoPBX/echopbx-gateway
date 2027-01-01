@@ -15,6 +15,7 @@ import (
 	"github.com/EchoPBX/echopbx-gateway/internal/asteriskrealtime"
 	"github.com/EchoPBX/echopbx-gateway/internal/dialplan"
 	"github.com/EchoPBX/echopbx-gateway/internal/extensions"
+	"github.com/EchoPBX/echopbx-gateway/internal/linestatus"
 	"github.com/EchoPBX/echopbx-gateway/internal/secrets"
 	"github.com/lib/pq"
 	"go.uber.org/zap"
@@ -426,6 +427,38 @@ func (s *Server) listSIPTrunks(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(items)
+}
+
+// lineStatus says whether each of the tenant's lines is registered, by line ID.
+// Only their usernames are given to the monitor, which is what keeps one
+// tenant's registrations and refused attempts from another. It can take a few
+// seconds, so it holds no lock.
+func (s *Server) lineStatus(w http.ResponseWriter, r *http.Request) {
+	if s.extensions == nil {
+		http.Error(w, "SIP trunk service unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	if !s.requireAdmin(w, r) {
+		return
+	}
+	lines, err := s.extensions.Lines(r.Context(), requestTenant(r).Tenant.ID)
+	if err != nil {
+		s.log.Warn("load lines failed", zap.Error(err))
+		http.Error(w, "unable to load the lines", http.StatusInternalServerError)
+		return
+	}
+	usernames := make([]string, len(lines))
+	for i, line := range lines {
+		usernames[i] = line.Username
+	}
+	statuses := s.lineMonitor.Status(r.Context(), usernames)
+	out := make(map[string]linestatus.Status, len(lines))
+	for _, line := range lines {
+		out[line.ID] = statuses[line.Username]
+	}
+	w.Header().Set("Cache-Control", "no-store, private")
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(out)
 }
 
 func (s *Server) createSIPTrunk(w http.ResponseWriter, r *http.Request) {

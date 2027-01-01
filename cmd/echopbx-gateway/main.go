@@ -10,6 +10,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/EchoPBX/echopbx-gateway/internal/ami"
 	"github.com/EchoPBX/echopbx-gateway/internal/ari"
 	"github.com/EchoPBX/echopbx-gateway/internal/asteriskrealtime"
 	"github.com/EchoPBX/echopbx-gateway/internal/config"
@@ -17,6 +18,7 @@ import (
 	"github.com/EchoPBX/echopbx-gateway/internal/events"
 	"github.com/EchoPBX/echopbx-gateway/internal/extensions"
 	"github.com/EchoPBX/echopbx-gateway/internal/httpserver"
+	"github.com/EchoPBX/echopbx-gateway/internal/linestatus"
 	"github.com/EchoPBX/echopbx-gateway/internal/logging"
 	"github.com/EchoPBX/echopbx-gateway/internal/plugins"
 	"github.com/EchoPBX/echopbx-gateway/internal/reloader"
@@ -77,6 +79,16 @@ Config:  ` + cfgPath + `
 		logger.Fatal("ari client", zap.Error(err))
 	}
 	srv.SetDialplanReloader(ariClient)
+	// One AMI client for the process, to be shared with the queues, and one
+	// monitor, which holds the refused attempts. Without AMI settings the client
+	// stays nil and every line is "unknown". Changing them needs a restart.
+	var amiClient *ami.Client
+	if cfg.AMI.Address != "" {
+		amiClient = ami.New(cfg.AMI.Address, cfg.AMI.Username, cfg.AMI.Password, logger)
+	}
+	lineMonitor := linestatus.New(amiClient, time.Now)
+	amiClient.OnEvent(lineMonitor.Observe) // before Run, or no events are asked for
+	srv.SetLineMonitor(lineMonitor)
 	// Does nothing unless ASTERISK_TENANT_CONTEXTS is on. It runs aside so an
 	// unreachable Asterisk does not delay startup.
 	syncContexts := func() {
@@ -108,6 +120,9 @@ Config:  ` + cfgPath + `
 	// ARI loop
 	ctx, cancel := context.WithCancel(context.Background())
 	go ariClient.Run(ctx)
+	if amiClient != nil {
+		go amiClient.Run(ctx)
+	}
 	go dbProbe.Run(ctx)
 	// Aside, so that Asterisk Realtime being down neither delays nor fails startup.
 	go srv.ResyncLines(ctx, 5*time.Second)
