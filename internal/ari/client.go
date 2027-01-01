@@ -5,8 +5,6 @@ import (
 	"crypto/tls"
 	"encoding/base64"
 	"errors"
-	"fmt"
-	"io"
 	"net/http"
 	"net/url"
 	"sync"
@@ -19,6 +17,10 @@ import (
 	"go.uber.org/zap"
 )
 
+// handshakeTimeout bounds the opening of the event connection; without it a
+// server that accepts and never answers is waited for until shutdown.
+var handshakeTimeout = 10 * time.Second
+
 type Client struct {
 	mu         sync.RWMutex
 	cfg        *config.Config
@@ -30,6 +32,24 @@ type Client struct {
 	lastError  string
 	lastEvent  time.Time
 	eventCount uint64
+	handler    func(map[string]any)
+	onConnect  func()
+}
+
+// SetHandler receives every event, in order, on the read loop: unlike the bus
+// it drops nothing, so fn must not block.
+func (c *Client) SetHandler(fn func(map[string]any)) {
+	c.mu.Lock()
+	c.handler = fn
+	c.mu.Unlock()
+}
+
+// OnConnect is called each time the event connection comes up, before its first
+// event. fn must not block.
+func (c *Client) OnConnect(fn func()) {
+	c.mu.Lock()
+	c.onConnect = fn
+	c.mu.Unlock()
 }
 
 type Status struct {
@@ -75,7 +95,7 @@ func (c *Client) Run(ctx context.Context) {
 			}
 			continue
 		}
-		d := websocket.Dialer{TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12}}
+		d := websocket.Dialer{TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12}, HandshakeTimeout: handshakeTimeout}
 		auth := base64.StdEncoding.EncodeToString([]byte(cfg.ARI.Username + ":" + cfg.ARI.Password))
 		header := http.Header{"User-Agent": {"echopbx-gateway"}, "Authorization": {"Basic " + auth}}
 		conn, response, err := d.DialContext(ctx, u.String(), header)
@@ -98,8 +118,12 @@ func (c *Client) Run(ctx context.Context) {
 		c.conn = conn
 		c.state = "connected"
 		c.lastError = ""
+		onConnect := c.onConnect
 		c.mu.Unlock()
 		c.log.Info("ARI connected")
+		if onConnect != nil {
+			onConnect()
+		}
 		for {
 			var msg map[string]any
 			if err := conn.ReadJSON(&msg); err != nil {
@@ -112,7 +136,11 @@ func (c *Client) Run(ctx context.Context) {
 			c.mu.Lock()
 			c.lastEvent = time.Now().UTC()
 			c.eventCount++
+			handler := c.handler
 			c.mu.Unlock()
+			if handler != nil {
+				handler(msg)
+			}
 			c.bus.Publish(sdk.Event{Type: "ari.event", Data: msg})
 		}
 		_ = conn.Close()
@@ -158,37 +186,9 @@ func (c *Client) ReloadDialplan(ctx context.Context) error {
 	if c.fakeEnabled() {
 		return nil
 	}
-	cfg := c.currentConfig()
-	if cfg.ARI.URL == "" {
-		return errors.New("ARI is not configured")
-	}
-	base, err := url.Parse(cfg.ARI.URL)
-	if err != nil || base.Host == "" || (base.Scheme != "http" && base.Scheme != "https") {
-		return errors.New("ARI URL must be an http(s) URL")
-	}
-	target := url.URL{Scheme: base.Scheme, Host: base.Host, Path: "/ari/asterisk/modules/pbx_config.so"}
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodPut, target.String(), nil)
-	if err != nil {
-		return errors.New("ARI dialplan reload request could not be built")
-	}
-	req.SetBasicAuth(cfg.ARI.Username, cfg.ARI.Password)
-	req.Header.Set("User-Agent", "echopbx-gateway")
-	resp, err := (&http.Client{}).Do(req)
-	if err != nil {
-		var urlErr *url.Error
-		if errors.As(err, &urlErr) {
-			return fmt.Errorf("ARI dialplan reload failed: %w", urlErr.Err)
-		}
-		return errors.New("ARI dialplan reload failed")
-	}
-	defer resp.Body.Close()
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
-	if resp.StatusCode != http.StatusNoContent && resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("ARI dialplan reload failed: HTTP %d", resp.StatusCode)
-	}
-	return nil
+	return c.request(ctx, "dialplan reload", http.MethodPut, "/asterisk/modules/pbx_config.so", nil, nil)
 }
 
 func (c *Client) Status() Status {

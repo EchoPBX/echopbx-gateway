@@ -2,6 +2,7 @@ package dialplan
 
 import (
 	"fmt"
+	"maps"
 	"regexp"
 	"slices"
 	"strconv"
@@ -56,6 +57,11 @@ type FlowNode struct {
 	Line     string `json:"line,omitempty"`
 	Number   string `json:"number,omitempty"`
 	CallerID string `json:"callerId,omitempty"`
+	// Queue, Priority and After shape a queue block. After are the seconds of
+	// waiting at which its events run.
+	Queue    string `json:"queue,omitempty"`
+	Priority int    `json:"priority,omitempty"`
+	After    []int  `json:"after,omitempty"`
 }
 
 // Outside is what a flow needs to call out: the endpoints allowed to, and the
@@ -103,6 +109,19 @@ var flowOutputs = map[string][]string{
 	"start": {"next"}, "ring": {"noanswer"}, "play": {"next"}, "hours": {"open", "closed"},
 	"menu": {"0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "none"}, "hangup": {},
 	"ask": {"ok", "failed"}, "repeat": {"again", "done"}, "if": {"yes", "no"}, "call": {"noanswer"},
+	"queue": {"nobody", "full", "unavailable"}, "back": {}, "leave": {"next"},
+}
+
+// outputs are a block's exits; a queue block also has one per event.
+func (n FlowNode) outputs() []string {
+	out := flowOutputs[n.Type]
+	if n.Type == "queue" {
+		out = slices.Clone(out)
+		for _, seconds := range n.After {
+			out = append(out, afterOutput+strconv.Itoa(seconds))
+		}
+	}
+	return out
 }
 
 var (
@@ -142,7 +161,7 @@ func ValidateFlow(graph FlowGraph) error {
 	if len(graph.Nodes) > maxFlowNodes {
 		return invalid("a flow can have at most 60 blocks")
 	}
-	types := map[string]string{}
+	nodes := map[string]FlowNode{}
 	starts := 0
 	saved := map[string]bool{}
 	for _, node := range graph.Nodes {
@@ -151,13 +170,13 @@ func ValidateFlow(graph FlowGraph) error {
 		}
 	}
 	for _, node := range graph.Nodes {
-		if !flowIDPattern.MatchString(node.ID) || types[node.ID] != "" {
+		if !flowIDPattern.MatchString(node.ID) || nodes[node.ID].Type != "" {
 			return invalid("every block needs its own id")
 		}
 		if _, known := flowOutputs[node.Type]; !known {
 			return invalid("unknown block " + strconv.Quote(node.Type))
 		}
-		types[node.ID] = node.Type
+		nodes[node.ID] = node
 		switch node.Type {
 		case "start":
 			starts++
@@ -227,6 +246,10 @@ func ValidateFlow(graph FlowGraph) error {
 			if node.Seconds < 5 || node.Seconds > 120 {
 				return invalid("let it ring for 5 to 120 seconds")
 			}
+		case "queue":
+			if err := validateQueueBlock(node); err != nil {
+				return err
+			}
 		case "hours":
 			if !timePattern.MatchString(node.From) || !timePattern.MatchString(node.To) {
 				return invalid("opening hours need a start and an end time, such as 09:00")
@@ -244,8 +267,8 @@ func ValidateFlow(graph FlowGraph) error {
 	}
 	used := map[string]bool{}
 	for _, edge := range graph.Edges {
-		from, to := types[edge.From], types[edge.To]
-		if from == "" || to == "" || to == "start" || !slices.Contains(flowOutputs[from], edge.Out) {
+		from, to := nodes[edge.From], nodes[edge.To].Type
+		if from.Type == "" || to == "" || to == "start" || !slices.Contains(from.outputs(), edge.Out) {
 			return invalid("a connection joins blocks that cannot be joined")
 		}
 		if used[edge.From+" "+edge.Out] {
@@ -253,27 +276,22 @@ func ValidateFlow(graph FlowGraph) error {
 		}
 		used[edge.From+" "+edge.Out] = true
 	}
-	return nil
+	_, err := branchBlocks(graph)
+	return err
 }
 
 // CompileFlow builds the extensions of one flow. Ids from the console never
 // reach Asterisk: blocks are numbered in order.
-func CompileFlow(tenantNumber, key int, graph FlowGraph, devices Devices, outside Outside) (map[string][]Application, error) {
+func CompileFlow(tenantNumber, key int, graph FlowGraph, devices Devices, outside Outside, queues QueueRefs) (map[string][]Application, error) {
 	if err := ValidateFlow(graph); err != nil {
 		return nil, err
 	}
-	name := map[string]string{}
-	n := 0
-	for _, node := range graph.Nodes {
-		if node.Type != "start" {
-			n++
-			name[node.ID] = fmt.Sprintf("%sn%d", FlowEntry(key), n)
-		}
+	inside, err := branchBlocks(graph)
+	if err != nil {
+		return nil, err
 	}
-	exits := map[string]string{}
-	for _, edge := range graph.Edges {
-		exits[edge.From+" "+edge.Out] = name[edge.To]
-	}
+	name := blockNames(key, graph)
+	exits := exitNames(graph, name)
 	context := FlowContext(tenantNumber)
 	label := func(exten string) string {
 		if exten == "" {
@@ -288,13 +306,25 @@ func CompileFlow(tenantNumber, key int, graph FlowGraph, devices Devices, outsid
 		add := func(app, data string) {
 			apps = append(apps, Application{Priority: len(apps) + 1, App: app, AppData: data})
 		}
-		exit := func(output string) string { return label(exits[node.ID+" "+output]) }
+		// Inside an event branch a line that was not drawn goes back to waiting.
+		exit := func(output string) string {
+			to := exits[node.ID+" "+output]
+			// What follows a leave block has no turn to go back to.
+			if to == "" && inside[node.ID] && node.Type != "leave" {
+				to = queueBack
+			}
+			return label(to)
+		}
 		if node.Type == "start" {
 			add("Goto", exit("next"))
 			out[FlowEntry(key)] = apps
 			continue
 		}
 		index++
+		// A back block is the return itself: lines to it jump straight there.
+		if node.Type == "back" {
+			continue
+		}
 		// at is a row of this block, to jump back or ahead to.
 		at := func(priority int) string { return fmt.Sprintf("%s,%s,%d", context, name[node.ID], priority) }
 		add("Set", "ECHOPBX_H=$[0${ECHOPBX_H}+1]")
@@ -351,6 +381,26 @@ func CompileFlow(tenantNumber, key int, graph FlowGraph, devices Devices, outsid
 			add("Goto", exit("closed"))
 		case "hangup":
 			add("Hangup", "")
+		case "queue":
+			_, ok := queues.Keys[node.Queue]
+			if !ok || queues.App == "" {
+				return nil, invalid("a queue block uses a queue that is not there")
+			}
+			add("Answer", "")
+			add("Stasis", fmt.Sprintf("%s,queue,%d,%s", queues.App, key, name[node.ID]))
+			// Reached when Stasis fails, and when the gateway cannot read the
+			// queue's exits and hands the call back.
+			add("Goto", exit("unavailable"))
+			maps.Copy(out, BackRows(queues.App))
+		case "leave":
+			again := len(apps) + 1
+			add("Stasis", fmt.Sprintf("%s,leave,%d,%s", queues.App, key, name[node.ID]))
+			// With the gateway away the turn is still open, and going on would let
+			// it pull the caller back later: wait with music and try again.
+			add("GotoIf", fmt.Sprintf(`$["${STASISSTATUS}" = "FAILED"]?%d`, again+3))
+			add("Goto", exit("next"))
+			add("MusicOnHold", "default,5")
+			add("Goto", at(again))
 		case "ask":
 			add("Answer", "")
 			add("Wait", "1")
@@ -395,7 +445,12 @@ func CompileFlow(tenantNumber, key int, graph FlowGraph, devices Devices, outsid
 			}
 			// As for outside calls dialled from a phone: a transfer could bring
 			// anyone's call here, so the channel's own endpoint is checked.
-			add("GotoIf", "$[${LEN(${BLINDTRANSFER})} > 0]?"+label(flowHangup))
+			// A refused caller who still has a turn goes back to waiting.
+			refused := label(flowHangup)
+			if inside[node.ID] {
+				refused = label(queueBack)
+			}
+			add("GotoIf", "$[${LEN(${BLINDTRANSFER})} > 0]?"+refused)
 			start := len(apps) + len(outside.Callers) + 2
 			for _, caller := range outside.Callers {
 				if !callerPattern.MatchString(caller) {
@@ -403,7 +458,11 @@ func CompileFlow(tenantNumber, key int, graph FlowGraph, devices Devices, outsid
 				}
 				add("GotoIf", fmt.Sprintf(`$["${CHANNEL(endpoint)}" = "%s"]?%s`, caller, at(start)))
 			}
-			add("Hangup", "")
+			if inside[node.ID] {
+				add("Goto", refused)
+			} else {
+				add("Hangup", "")
+			}
 			if node.CallerID != "" {
 				shown := placeholderPattern.ReplaceAllStringFunc(node.CallerID, func(p string) string { return stored(p[1 : len(p)-1]) })
 				add("Set", "CALLERID(num)="+shown)
@@ -423,7 +482,9 @@ func CompileFlow(tenantNumber, key int, graph FlowGraph, devices Devices, outsid
 var flowRows = func() map[string]*regexp.Regexp {
 	const (
 		// jump is a row of the same context.
-		jump    = `echopbx-t[0-9]{3}-flows,(f[0-9]+n[0-9]+|hangup),[0-9]{1,3}`
+		jump    = `echopbx-t[0-9]{3}-flows,(f[0-9]+n[0-9]+|hangup|qback),[0-9]{1,3}`
+		app     = `[A-Za-z0-9_.-]{1,64}`
+		block   = `[0-9]{1,9},f[0-9]+n[0-9]+`
 		sound   = `[A-Za-z0-9][A-Za-z0-9_./-]{0,63}`
 		entered = `\$\{FILTER\(0-9,\$\{ECHOPBX_C\}\)\}`
 		saved   = `\$\{FILTER\(0-9,\$\{ECHOPBX_V_[a-z][a-z0-9_]{0,19}\}\)\}`
@@ -456,11 +517,17 @@ var flowRows = func() map[string]*regexp.Regexp {
 			`ECHOPBX_V_[a-z][a-z0-9_]{0,19}=`+entered,
 			`CALLERID\((num|name)\)=\+?[0-9]{0,20}(`+saved+`[0-9]{0,20}){0,4}`,
 		),
-		"Goto":       exactly(jump),
-		"GotoIf":     exactly(`\$\[(` + strings.Join(conditions, "|") + `)\]\?` + jump),
-		"GotoIfTime": exactly(`[0-9:]{5}-[0-9:]{5},[a-z&]{3,27},\*,\*,[A-Za-z][A-Za-z0-9_+/-]{0,40}\?` + jump),
-		"Read":       exactly(`ECHOPBX_D,(`+sound+`)?,1,,1,[0-9]{1,2}`, `ECHOPBX_C,(`+sound+`)?,[0-9]{1,2},,1,[0-9]{1,2}`),
-		"Dial":       exactly(`(\$\{ECHOPBX_T\}|`+targets+`),[0-9]{1,3},i`, `PJSIP/\+?[0-9]{1,20}@echopbx_c[0-9a-f]{20},[0-9]{1,3},i`),
+		"Goto": exactly(jump, `1`),
+		"GotoIf": exactly(`\$\[(`+strings.Join(conditions, "|")+`)\]\?`+jump,
+			// Within one extension: the retries of qback and of a leave block, and a
+			// phone code's refusal.
+			`\$\["\$\{STASISSTATUS\}" = "FAILED"\]\?(4|6)`, `\$\[\$\{LEN\(\$\{BLINDTRANSFER\}\)\} > 0\]\?4`),
+		"Stasis": exactly(app+`,(queue|leave),`+block, app+`,direct,[0-9]{1,9}`, app+`,back`,
+			app+`,member,(join|leave|pause),[0-9]{1,9}`),
+		"MusicOnHold": exactly(`default,5`),
+		"GotoIfTime":  exactly(`[0-9:]{5}-[0-9:]{5},[a-z&]{3,27},\*,\*,[A-Za-z][A-Za-z0-9_+/-]{0,40}\?` + jump),
+		"Read":        exactly(`ECHOPBX_D,(`+sound+`)?,1,,1,[0-9]{1,2}`, `ECHOPBX_C,(`+sound+`)?,[0-9]{1,2},,1,[0-9]{1,2}`),
+		"Dial":        exactly(`(\$\{ECHOPBX_T\}|`+targets+`),[0-9]{1,3},i`, `PJSIP/\+?[0-9]{1,20}@echopbx_c[0-9a-f]{20},[0-9]{1,3},i`),
 	}
 }()
 
@@ -470,7 +537,7 @@ func VerifyFlowRows(contextName string, rows map[string][]Application) error {
 		return invalid("not a flow context")
 	}
 	for exten, apps := range rows {
-		if !regexp.MustCompile(`^(f[0-9]+(n[0-9]+)?|hangup)$`).MatchString(exten) {
+		if !regexp.MustCompile(`^(f[0-9]+(n[0-9]+)?|hangup|qback|[qjlp][0-9]+)$`).MatchString(exten) {
 			return invalid("not a flow extension")
 		}
 		for i, app := range apps {

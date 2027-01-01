@@ -42,7 +42,7 @@ func rows(apps []Application) string {
 }
 
 func TestAFlowCompilesToOneExtensionPerBlock(t *testing.T) {
-	got, err := CompileFlow(2, 7, sample(), allSoftphones, Outside{})
+	got, err := CompileFlow(2, 7, sample(), allSoftphones, Outside{}, QueueRefs{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -78,7 +78,7 @@ func TestAFlowCompilesToOneExtensionPerBlock(t *testing.T) {
 func TestARingWithNobodyLeftGoesStraightOn(t *testing.T) {
 	graph := FlowGraph{Nodes: []FlowNode{{ID: "start", Type: "start"}, {ID: "r", Type: "ring", Extensions: []string{"999"}, Seconds: 20}},
 		Edges: []FlowEdge{{From: "start", Out: "next", To: "r"}}}
-	got, err := CompileFlow(1, 3, graph, allSoftphones, Outside{})
+	got, err := CompileFlow(1, 3, graph, allSoftphones, Outside{}, QueueRefs{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -105,7 +105,7 @@ func TestFlowsThatCannotBePublishedAreRefused(t *testing.T) {
 	for name, spoil := range bad {
 		graph := sample()
 		spoil(&graph)
-		if _, err := CompileFlow(1, 1, graph, allSoftphones, Outside{}); err == nil {
+		if _, err := CompileFlow(1, 1, graph, allSoftphones, Outside{}, QueueRefs{}); err == nil {
 			t.Errorf("%s was accepted", name)
 		}
 	}
@@ -133,7 +133,7 @@ func TestRingingManyPeopleFitsAsterisksRows(t *testing.T) {
 	}
 	graph := FlowGraph{Nodes: []FlowNode{{ID: "start", Type: "start"}, {ID: "r", Type: "ring", Extensions: people, Seconds: 20}},
 		Edges: []FlowEdge{{From: "start", Out: "next", To: "r"}}}
-	got, err := CompileFlow(999, 1, graph, func(n string) (string, bool, bool, error) { return "echopbx_t999_" + n, true, true, nil }, Outside{})
+	got, err := CompileFlow(999, 1, graph, func(n string) (string, bool, bool, error) { return "echopbx_t999_" + n, true, true, nil }, Outside{}, QueueRefs{})
 	if err != nil {
 		t.Fatal(err)
 	}

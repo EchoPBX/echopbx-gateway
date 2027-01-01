@@ -10,6 +10,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/EchoPBX/echopbx-gateway/internal/ami"
 	"github.com/EchoPBX/echopbx-gateway/internal/ari"
 	"github.com/EchoPBX/echopbx-gateway/internal/asteriskrealtime"
 	"github.com/EchoPBX/echopbx-gateway/internal/config"
@@ -17,6 +18,7 @@ import (
 	"github.com/EchoPBX/echopbx-gateway/internal/events"
 	"github.com/EchoPBX/echopbx-gateway/internal/extensions"
 	"github.com/EchoPBX/echopbx-gateway/internal/httpserver"
+	"github.com/EchoPBX/echopbx-gateway/internal/linestatus"
 	"github.com/EchoPBX/echopbx-gateway/internal/logging"
 	"github.com/EchoPBX/echopbx-gateway/internal/plugins"
 	"github.com/EchoPBX/echopbx-gateway/internal/reloader"
@@ -77,6 +79,13 @@ Config:  ` + cfgPath + `
 		logger.Fatal("ari client", zap.Error(err))
 	}
 	srv.SetDialplanReloader(ariClient)
+	// One AMI client for the process, shared by the queues and one monitor,
+	// which holds the refused attempts. Without AMI settings it does nothing and
+	// every line is "unknown"; SIGHUP may give it some.
+	amiClient := ami.New(cfg.AMI.Address, cfg.AMI.Username, cfg.AMI.Password, logger)
+	lineMonitor := linestatus.New(amiClient, time.Now)
+	amiClient.OnEvent(lineMonitor.Observe) // before Run, or no events are asked for
+	srv.SetLineMonitor(lineMonitor)
 	// Does nothing unless ASTERISK_TENANT_CONTEXTS is on. It runs aside so an
 	// unreachable Asterisk does not delay startup.
 	syncContexts := func() {
@@ -107,7 +116,15 @@ Config:  ` + cfgPath + `
 
 	// ARI loop
 	ctx, cancel := context.WithCancel(context.Background())
+	// Before ARI runs, so that no event passes the queues by.
+	queues, waitQueues := startQueues(ctx, cfg, ariClient, amiClient, extensionRepo, logger)
+	if queues != nil { // a nil *queue.Engine in the interface would not be nil
+		srv.SetQueueEngine(queues)
+	}
 	go ariClient.Run(ctx)
+	// AMI outlives ctx: the queues may still be pulling a caller back.
+	amiCtx, stopAMI := context.WithCancel(context.Background())
+	go amiClient.Run(amiCtx)
 	go dbProbe.Run(ctx)
 	// Aside, so that Asterisk Realtime being down neither delays nor fails startup.
 	go srv.ResyncLines(ctx, 5*time.Second)
@@ -120,6 +137,10 @@ Config:  ` + cfgPath + `
 			return
 		}
 		ariClient.Reload(newCfg)
+		amiClient.Reconfigure(newCfg.AMI.Address, newCfg.AMI.Username, newCfg.AMI.Password)
+		if queues == nil && newCfg.ARI.URL != "" && !newCfg.ARI.Fake {
+			logger.Warn("restart the gateway to start the queues")
+		}
 		srv.Reload(newCfg)
 		pluginMgr.Reload("/etc/echopbx/plugins.json")
 		cfg = newCfg
@@ -154,6 +175,9 @@ Config:  ` + cfgPath + `
 	logger.Info("shutting down...")
 	cancel()
 	ariClient.Close()
+	// Lets the sounds it is playing finish their own calls.
+	waitQueues()
+	stopAMI()
 
 	ctxTimeout, cancel2 := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel2()

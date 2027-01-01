@@ -79,6 +79,26 @@ remove anything from Asterisk: the other tenants' phones keep registering and
 calling until their extensions are deleted. Deleting an extension, route or
 tenant still removes it from Asterisk. Context lines in `ast_config` stay.
 
+## Call queues
+
+Apply `db/migrations/019_queues.sql` after 018. The queues run in the gateway:
+they start when the database and `ASTERISK_ARI_BASE_URL` are configured, and
+their dialplan needs tenant contexts (above).
+
+- AMI is used to pull a queued caller back out of an event branch, and to read
+  line registrations: `ASTERISK_AMI_ADDRESS` (`host:port`),
+  `ASTERISK_AMI_USERNAME` and `ASTERISK_AMI_PASSWORD` (YAML `ami`), all three or
+  none. Give the AMI user `write = call` and `read = security`, limited to the
+  gateway's address. In `manager.conf`, write `deny` before `permit`: the last
+  rule that matches wins. Without AMI, or while not logged in, callers in an
+  event branch are not offered to members.
+- The ARI user must not be read-only.
+- Run one gateway at a time: stop the old one before starting its replacement
+  (Kubernetes: one replica, strategy `Recreate`).
+- SIGHUP reloads the ARI and AMI settings, but does not move the ARI event
+  connection to a new server or user: restart after changing those. Queues that
+  were off at startup need a restart to start.
+
 ## Extension devices
 
 Apply `db/migrations/013_extension_devices.sql` after 012. Each extension has two

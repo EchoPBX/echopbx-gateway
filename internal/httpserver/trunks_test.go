@@ -1,13 +1,16 @@
 package httpserver
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
+	"reflect"
 	"regexp"
 	"strings"
 	"testing"
 
 	"github.com/EchoPBX/echopbx-gateway/internal/extensions"
+	"github.com/EchoPBX/echopbx-gateway/internal/linestatus"
 )
 
 const (
@@ -483,4 +486,73 @@ func TestFlagOffLineStaysPending(t *testing.T) {
 		t.Errorf("flag off touched Asterisk: %s\n%s\n%s", line.ProvisioningState, w.routes(), w.declared())
 	}
 	w.want(204, w.alice, "DELETE", "/v1/sip-trunks/"+line.ID, w.a, "")
+}
+
+// fakeLines records which accounts it was asked about.
+type fakeLines struct{ asked [][]string }
+
+func (f *fakeLines) Status(_ context.Context, usernames []string) map[string]linestatus.Status {
+	f.asked = append(f.asked, usernames)
+	out := map[string]linestatus.Status{}
+	for _, username := range usernames {
+		out[username] = linestatus.Status{Registration: "registered", Failures: []linestatus.Failure{}}
+	}
+	return out
+}
+
+func TestLineStatusStaysInItsTenant(t *testing.T) {
+	w := lineWorld(t)
+	a := w.addLine(w.alice, w.a, "Front")
+	b := w.addLine(w.bob, w.b, "Back")
+	status := func(who person, tenantID string) map[string]linestatus.Status {
+		t.Helper()
+		var out map[string]linestatus.Status
+		if err := json.Unmarshal([]byte(w.want(200, who, "GET", "/v1/sip-trunks/status", tenantID, "")), &out); err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	// Without AMI every line is unknown.
+	if got := status(w.alice, w.a); len(got) != 1 || got[a.ID].Registration != "unknown" || got[a.ID].Failures == nil {
+		t.Errorf("without a monitor: %+v", got)
+	}
+	monitor := &fakeLines{}
+	w.srv.SetLineMonitor(monitor)
+	// A carrier is not a line, so it is not asked about.
+	w.addCarrier(w.alice, w.a, `{"name":"Carrier","provider":"generic","sipDomain":"sip.example.test","authType":"credentials","authUsername":"me","password":"0123456789abcdef"}`)
+	for _, c := range []struct {
+		who      person
+		tenantID string
+		line     extensions.SIPTrunk
+	}{{w.alice, w.a, a}, {w.bob, w.b, b}} {
+		monitor.asked = nil
+		if got := status(c.who, c.tenantID); len(got) != 1 || got[c.line.ID].Registration != "registered" {
+			t.Errorf("%s: %+v", c.line.Name, got)
+		}
+		if want := [][]string{{c.line.AuthUsername}}; !reflect.DeepEqual(monitor.asked, want) {
+			t.Errorf("%s asked %v, want %v", c.line.Name, monitor.asked, want)
+		}
+	}
+	monitor.asked = nil
+	if resp := w.do(w.bob, "GET", "/v1/sip-trunks/status", w.a, ""); resp.Code < 400 {
+		t.Errorf("another tenant: %d %s", resp.Code, resp.Body)
+	}
+	if len(monitor.asked) != 0 {
+		t.Errorf("asked for a stranger: %v", monitor.asked)
+	}
+}
+
+func TestLineStatusNeedsTrunksPermission(t *testing.T) {
+	w := lineWorld(t)
+	w.addLine(w.alice, w.a, "Front")
+	monitor := &fakeLines{}
+	w.srv.SetLineMonitor(monitor)
+	w.customRole("pbx", "trunks.manage")
+	w.customRole("hr", "users.manage", "extensions.manage", "dialplans.manage")
+	w.want(403, w.person("hr@example.test", w.a, "hr"), "GET", "/v1/sip-trunks/status", w.a, "")
+	w.want(401, person{}, "GET", "/v1/sip-trunks/status", w.a, "")
+	if len(monitor.asked) != 0 {
+		t.Errorf("asked without permission: %v", monitor.asked)
+	}
+	w.want(200, w.person("pbx@example.test", w.a, "pbx"), "GET", "/v1/sip-trunks/status", w.a, "")
 }

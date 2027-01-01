@@ -88,3 +88,22 @@ func (r *Repository) ExtensionDevices(ctx context.Context, tenantID, number stri
 	}
 	return endpoint, softphone, external, err
 }
+
+// FlowByKey finds a tenant's flow by the key its Asterisk extensions carry.
+func (r *Repository) FlowByKey(ctx context.Context, tenantNumber, key int) (CallFlow, error) {
+	return scanFlow(r.db.QueryRowContext(ctx, `SELECT `+flowColumns+` FROM call_flows WHERE key=$2 AND tenant_id=(SELECT id FROM tenants WHERE number=$1)`, tenantNumber, key))
+}
+
+// FlowAnyTenant finds a flow by ID alone, with its tenant's number. It is for
+// the queue runtime, whose IDs come from its own turns, never from a request.
+func (r *Repository) FlowAnyTenant(ctx context.Context, id string) (CallFlow, int, error) {
+	var flow CallFlow
+	var graph []byte
+	var tenantNumber int
+	err := r.db.QueryRowContext(ctx, `SELECT f.id::text,f.key,f.name,f.number,f.graph,t.number FROM call_flows f JOIN tenants t ON t.id=f.tenant_id WHERE f.id=$1::uuid`, id).
+		Scan(&flow.ID, &flow.Key, &flow.Name, &flow.Number, &graph, &tenantNumber)
+	if err != nil {
+		return flow, 0, noRowsForBadID(err)
+	}
+	return flow, tenantNumber, json.Unmarshal(graph, &flow.Graph)
+}

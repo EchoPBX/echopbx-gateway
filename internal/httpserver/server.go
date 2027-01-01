@@ -21,6 +21,7 @@ import (
 	"github.com/EchoPBX/echopbx-gateway/internal/dialplan"
 	"github.com/EchoPBX/echopbx-gateway/internal/extensions"
 	"github.com/EchoPBX/echopbx-gateway/internal/jwt"
+	"github.com/EchoPBX/echopbx-gateway/internal/linestatus"
 	"github.com/EchoPBX/echopbx-gateway/internal/oidc"
 	"github.com/EchoPBX/echopbx-gateway/internal/secrets"
 	"github.com/EchoPBX/echopbx-sdk"
@@ -31,13 +32,16 @@ import (
 )
 
 type Server struct {
-	cfg                *config.Config
-	log                *zap.Logger
-	bus                sdk.Bus
-	r                  *chi.Mux
-	jwt                *jwt.Validator
-	jwtErr             error
-	serviceStatus      func() any
+	cfg           *config.Config
+	log           *zap.Logger
+	bus           sdk.Bus
+	r             *chi.Mux
+	jwt           *jwt.Validator
+	jwtErr        error
+	serviceStatus func() any
+	lineMonitor   interface {
+		Status(context.Context, []string) map[string]linestatus.Status
+	}
 	extensions         *extensions.Repository
 	assignedExtensions interface {
 		AssignedForUser(context.Context, string, string, string) (extensions.Extension, error)
@@ -63,6 +67,8 @@ type Server struct {
 		HasLineAccount(context.Context, string, string, string) (bool, error)
 	}
 	dialplanReloader interface{ ReloadDialplan(context.Context) error }
+	// queueEngine is nil until the queues run.
+	queueEngine queueEngine
 	// asteriskMu serialises configuration changes that reach Asterisk, so a
 	// context sync or tenant deletion never interleaves with a publish.
 	asteriskMu       sync.Mutex
@@ -90,6 +96,8 @@ func New(cfg *config.Config, log *zap.Logger, bus sdk.Bus) *Server {
 		AllowedHeaders: []string{"Accept", "Authorization", "Content-Type", tenantHeader},
 	}))
 	s := &Server{cfg: cfg, log: log, bus: bus, r: r, jwt: v, jwtErr: jwtErr, secretBox: secretBox, loginAttempts: make(map[string][]time.Time), oidcStates: make(map[string]oidcAuthState)}
+	// Until main sets one that can ask Asterisk, every line is "unknown".
+	s.lineMonitor = linestatus.New(nil, time.Now)
 	s.routes()
 	return s
 }
@@ -100,6 +108,11 @@ func (s *Server) Reload(cfg *config.Config) {
 	s.secretBox, _ = secrets.New(cfg.SecretEncryptionKey)
 }
 func (s *Server) SetServiceStatus(provider func() any) { s.serviceStatus = provider }
+func (s *Server) SetLineMonitor(monitor interface {
+	Status(context.Context, []string) map[string]linestatus.Status
+}) {
+	s.lineMonitor = monitor
+}
 func (s *Server) SetExtensionRepository(repo *extensions.Repository) {
 	s.extensions = repo
 	s.assignedExtensions = repo
@@ -206,12 +219,21 @@ func (s *Server) routes() {
 	s.r.Post("/v1/call-flows", s.tenantRoute(s.saveFlow))
 	s.r.Put("/v1/call-flows/{flowID}", s.tenantRoute(s.saveFlow))
 	s.r.Delete("/v1/call-flows/{flowID}", s.tenantRoute(s.deleteFlow))
+	s.r.Get("/v1/queues", s.tenantRoute(s.listQueues))
+	s.r.Post("/v1/queues", s.tenantRoute(s.saveQueue))
+	s.r.Get("/v1/queues/candidates", s.tenantRoute(s.listQueueCandidates))
+	s.r.Put("/v1/queues/{queueID}", s.tenantRoute(s.saveQueue))
+	s.r.Delete("/v1/queues/{queueID}", s.tenantRoute(s.deleteQueue))
+	s.r.Put("/v1/queues/{queueID}/members/{extensionID}", s.tenantRoute(s.setQueueMember))
+	s.r.Get("/v1/me/queues", s.tenantRoute(s.listMyQueues))
+	s.r.Put("/v1/me/queues/{queueID}/extensions/{extensionID}", s.tenantRoute(s.setMyQueue))
 	s.r.Get("/v1/gateways", s.tenantRoute(s.listGateways))
 	s.r.Post("/v1/gateways", s.tenantRoute(s.createGateway))
 	s.r.Put("/v1/gateways/{gatewayID}", s.tenantRoute(s.updateGateway))
 	s.r.Delete("/v1/gateways/{gatewayID}", s.tenantRoute(s.deleteGateway))
 	s.r.Get("/v1/sip-trunks", s.tenantRoute(s.listSIPTrunks))
 	s.r.Post("/v1/sip-trunks", s.tenantRoute(s.createSIPTrunk))
+	s.r.Get("/v1/sip-trunks/status", s.tenantRoute(s.lineStatus))
 	s.r.Put("/v1/sip-trunks/{trunkID}", s.tenantRoute(s.updateSIPTrunk))
 	s.r.Delete("/v1/sip-trunks/{trunkID}", s.tenantRoute(s.deleteSIPTrunk))
 	s.r.Post("/v1/sip-trunks/{trunkID}/sip-account", s.tenantRoute(s.newLineAccount))
