@@ -87,17 +87,25 @@ type DeviceChanged struct {
 	State    DeviceState
 }
 
+// ChannelReplaced is the StasisStart of a channel that takes the place of
+// another, as a blind transfer out of one of our bridges does.
+type ChannelReplaced struct {
+	Old string
+	New Channel
+}
+
 // Connected says the ARI event connection is up, possibly after a gap.
 type Connected struct{}
 
 // Tick lets time pass.
 type Tick struct{}
 
-func (CallerEntered) isEvent()  {}
-func (ChannelGone) isEvent()    {}
-func (ChannelLeft) isEvent()    {}
-func (ChannelTalking) isEvent() {}
-func (MemberAnswered) isEvent() {}
-func (DeviceChanged) isEvent()  {}
-func (Connected) isEvent()      {}
-func (Tick) isEvent()           {}
+func (CallerEntered) isEvent()   {}
+func (ChannelReplaced) isEvent() {}
+func (ChannelGone) isEvent()     {}
+func (ChannelLeft) isEvent()     {}
+func (ChannelTalking) isEvent()  {}
+func (MemberAnswered) isEvent()  {}
+func (DeviceChanged) isEvent()   {}
+func (Connected) isEvent()       {}
+func (Tick) isEvent()            {}

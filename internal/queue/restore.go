@@ -310,6 +310,14 @@ func (e *Engine) reconcile(c *call, channels map[string]Channel) error {
 		return nil
 	}
 	if c.State == TurnConnected {
+		// Someone a transfer put in the member's place.
+		if _, ok := channels[peer]; ok && caller.InStasis {
+			c.memberChannel = peer
+			e.handOver(c)
+			e.watch(peer)
+			e.watch(c.ChannelID)
+			return nil
+		}
 		// The member is gone. A caller still in the application with nobody to
 		// talk to is hung up; any other was transferred.
 		e.memberGone(c, caller.InStasis && peer == "")

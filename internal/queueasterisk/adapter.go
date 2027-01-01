@@ -102,10 +102,14 @@ func Translate(raw map[string]any) (queue.Event, bool) {
 		if len(args) == 2 && args[0] == "attempt" {
 			return queue.MemberAnswered{AttemptID: args[1], ChannelID: id}, true
 		}
-		return queue.CallerEntered{Channel: queue.Channel{
+		ch := queue.Channel{
 			ID: id, Name: text(raw, "channel", "name"), Caller: text(raw, "channel", "caller", "number"),
 			Context: text(raw, "channel", "dialplan", "context"), InStasis: true,
-		}, Args: args}, true
+		}
+		if old := text(raw, "replace_channel", "id"); old != "" && len(args) == 0 {
+			return queue.ChannelReplaced{Old: old, New: ch}, true
+		}
+		return queue.CallerEntered{Channel: ch, Args: args}, true
 	case "StasisEnd":
 		if id != "" {
 			return queue.ChannelLeft{ID: id}, true

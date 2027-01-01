@@ -38,6 +38,9 @@ func TestTranslate(t *testing.T) {
 			queue.CallerEntered{Channel: queue.Channel{ID: "c1", Name: "PJSIP/caller-0001", Caller: "600", Context: "echopbx-t001-flows", InStasis: true}, Args: []string{"queue", "3", "q1"}}},
 		{"StasisStart of a ring leg", `{"type":"StasisStart","args":["attempt","a-1"],` + ch + `}`,
 			queue.MemberAnswered{AttemptID: "a-1", ChannelID: "c1"}},
+		// A blind transfer out of our bridge: no arguments, and in place of another.
+		{"StasisStart in place of another", `{"type":"StasisStart","args":[],"replace_channel":{"id":"c0"},` + ch + `}`,
+			queue.ChannelReplaced{Old: "c0", New: queue.Channel{ID: "c1", Name: "PJSIP/caller-0001", Caller: "600", Context: "echopbx-t001-flows", InStasis: true}}},
 		{"StasisEnd", `{"type":"StasisEnd",` + ch + `}`, queue.ChannelLeft{ID: "c1"}},
 		{"ChannelDestroyed", `{"type":"ChannelDestroyed","cause":16,` + ch + `}`, queue.ChannelGone{ID: "c1"}},
 		{"Dial answered", `{"type":"Dial","dialstatus":"ANSWER","caller":{"id":"c1"},"peer":{"id":"c2"}}`, queue.ChannelTalking{ID: "c1"}},

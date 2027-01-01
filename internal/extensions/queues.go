@@ -94,7 +94,7 @@ func (r *Repository) DeleteQueue(ctx context.Context, tenantID, id string) error
 // when the extension is disabled. It takes no tenant ID: the caller must check
 // that the queue belongs to its tenant first.
 func (r *Repository) QueueMembers(ctx context.Context, queueID string) ([]queue.Member, error) {
-	rows, err := r.db.QueryContext(ctx, `SELECT e.id::text,e.extension,e.enabled,e.sip_endpoint_id,e.softphone_enabled,e.sip_enabled,m.joined,m.paused,m.missed,m.last_call_at
+	rows, err := r.db.QueryContext(ctx, `SELECT e.id::text,e.extension,e.display_name,e.enabled,e.sip_endpoint_id,e.softphone_enabled,e.sip_enabled,m.joined,m.paused,m.missed,m.last_call_at
 		FROM queue_members m JOIN extensions e ON e.tenant_id=m.tenant_id AND e.id=m.extension_id
 		WHERE m.queue_id=$1::uuid ORDER BY e.extension,e.id`, queueID)
 	if err != nil {
@@ -107,7 +107,7 @@ func (r *Repository) QueueMembers(ctx context.Context, queueID string) ([]queue.
 		var enabled, softphone, sip bool
 		var endpoint string
 		var lastCall sql.NullTime
-		if err := rows.Scan(&m.ExtensionID, &m.Number, &enabled, &endpoint, &softphone, &sip, &m.Joined, &m.Paused, &m.Missed, &lastCall); err != nil {
+		if err := rows.Scan(&m.ExtensionID, &m.Number, &m.Name, &enabled, &endpoint, &softphone, &sip, &m.Joined, &m.Paused, &m.Missed, &lastCall); err != nil {
 			return nil, err
 		}
 		if enabled && softphone {

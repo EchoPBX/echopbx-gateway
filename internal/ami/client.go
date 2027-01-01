@@ -21,19 +21,23 @@ const (
 	retryAfter  = time.Second
 )
 
-var errDisconnected = errors.New("AMI connection lost")
+var (
+	errDisconnected  = errors.New("AMI connection lost")
+	errNotConfigured = errors.New("AMI is not configured")
+)
 
 // message is one block of "Key: value" lines.
 type message map[string]string
 
 // Client keeps one logged-in AMI connection. Errors never carry the secret.
 type Client struct {
-	addr, user, secret string
-	log                *zap.Logger
+	log *zap.Logger
 
 	write sync.Mutex // one action on the wire at a time
 
 	mu      sync.Mutex
+	set     settings
+	changed chan struct{}       // closed when set is replaced
 	conn    net.Conn            // nil until logged in
 	ready   chan struct{}       // closed while conn is set
 	pending map[string]*pending // by ActionID
@@ -49,10 +53,33 @@ type pending struct {
 	list    []message
 }
 
+// settings are where and as whom to log in. An empty addr means no AMI.
+type settings struct{ addr, user, secret string }
+
+// New takes an empty address to mean that there is no AMI: nothing is dialled
+// and every action fails, until Reconfigure gives one.
 func New(addr, user, secret string, log *zap.Logger) *Client {
-	return &Client{addr: addr, user: user, secret: secret, log: log,
-		ready: make(chan struct{}), pending: map[string]*pending{},
+	return &Client{set: settings{addr, user, secret}, log: log,
+		changed: make(chan struct{}), ready: make(chan struct{}), pending: map[string]*pending{},
 		events: make(chan message, eventBacklog)}
+}
+
+// Reconfigure changes the settings of a running client. A change drops the
+// connection, failing the actions waiting on it, and connects anew.
+func (c *Client) Reconfigure(addr, user, secret string) {
+	next := settings{addr, user, secret}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if next == c.set {
+		return
+	}
+	c.set = next
+	close(c.changed)
+	c.changed = make(chan struct{})
+	if c.conn != nil {
+		_ = c.conn.Close()
+		c.dropLocked()
+	}
 }
 
 // Run connects, and reconnects, until ctx ends. It must be called once.
@@ -65,19 +92,41 @@ func (c *Client) Run(ctx context.Context) {
 		c.dispatch(ctx)
 	}()
 	for ctx.Err() == nil {
-		if err := c.serve(ctx); err != nil && ctx.Err() == nil {
-			c.log.Warn("AMI", zap.Error(err))
+		c.mu.Lock()
+		set, changed := c.set, c.changed
+		c.mu.Unlock()
+		var retry <-chan time.Time // never, without an address
+		if set.addr != "" {
+			c.connect(ctx, set, changed)
+			retry = time.After(retryAfter)
 		}
 		select {
 		case <-ctx.Done():
-		case <-time.After(retryAfter):
+		case <-changed:
+		case <-retry:
 		}
 	}
 }
 
+// connect serves one connection, which new settings end.
+func (c *Client) connect(ctx context.Context, set settings, changed <-chan struct{}) {
+	own, cancel := context.WithCancel(ctx)
+	defer cancel()
+	go func() {
+		select {
+		case <-changed:
+			cancel()
+		case <-own.Done():
+		}
+	}()
+	if err := c.serve(own, set); err != nil && own.Err() == nil {
+		c.log.Warn("AMI", zap.Error(err))
+	}
+}
+
 // serve is one connection: log in, then read until it fails.
-func (c *Client) serve(ctx context.Context) error {
-	conn, err := (&net.Dialer{Timeout: dialTimeout}).DialContext(ctx, "tcp", c.addr)
+func (c *Client) serve(ctx context.Context, set settings) error {
+	conn, err := (&net.Dialer{Timeout: dialTimeout}).DialContext(ctx, "tcp", set.addr)
 	if err != nil {
 		return fmt.Errorf("connect: %w", err)
 	}
@@ -86,10 +135,14 @@ func (c *Client) serve(ctx context.Context) error {
 	defer stop()
 
 	r := bufio.NewReader(conn)
-	if err := c.login(conn, r); err != nil {
+	if err := c.login(conn, r, set); err != nil {
 		return err
 	}
 	c.mu.Lock()
+	if c.set != set {
+		c.mu.Unlock()
+		return nil
+	}
 	c.conn = conn
 	close(c.ready)
 	c.mu.Unlock()
@@ -105,8 +158,8 @@ func (c *Client) serve(ctx context.Context) error {
 	}
 }
 
-func (c *Client) login(conn net.Conn, r *bufio.Reader) error {
-	if unsafe(c.user) || unsafe(c.secret) {
+func (c *Client) login(conn net.Conn, r *bufio.Reader, set settings) error {
+	if unsafe(set.user) || unsafe(set.secret) {
 		return errors.New("AMI credentials must not contain line breaks")
 	}
 	_ = conn.SetDeadline(time.Now().Add(dialTimeout))
@@ -119,8 +172,8 @@ func (c *Client) login(conn net.Conn, r *bufio.Reader) error {
 		events = "security"
 	}
 	c.mu.Unlock()
-	if _, err := io.WriteString(conn, "Action: Login\r\nActionID: login\r\nUsername: "+c.user+
-		"\r\nSecret: "+c.secret+"\r\nEvents: "+events+"\r\n\r\n"); err != nil {
+	if _, err := io.WriteString(conn, "Action: Login\r\nActionID: login\r\nUsername: "+set.user+
+		"\r\nSecret: "+set.secret+"\r\nEvents: "+events+"\r\n\r\n"); err != nil {
 		return fmt.Errorf("send login: %w", err)
 	}
 	for {
@@ -187,8 +240,16 @@ func (c *Client) deliver(msg message) {
 func (c *Client) disconnected() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.conn = nil
-	c.ready = make(chan struct{})
+	c.dropLocked()
+}
+
+// dropLocked forgets the connection. Those waiting for one keep the ready
+// channel they wait on, so it is replaced only once it has been closed.
+func (c *Client) dropLocked() {
+	if c.conn != nil {
+		c.conn = nil
+		c.ready = make(chan struct{})
+	}
 	for id, p := range c.pending {
 		delete(c.pending, id)
 		close(p.answer)
@@ -265,8 +326,11 @@ func (c *Client) register(ctx context.Context) (net.Conn, string, chan []message
 			c.mu.Unlock()
 			return conn, id, answers, nil
 		}
-		ready := c.ready
+		ready, none := c.ready, c.set.addr == ""
 		c.mu.Unlock()
+		if none {
+			return nil, "", nil, errNotConfigured
+		}
 		select {
 		case <-ready:
 		case <-ctx.Done():

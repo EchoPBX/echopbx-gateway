@@ -221,6 +221,7 @@ func (s *Server) routes() {
 	s.r.Delete("/v1/call-flows/{flowID}", s.tenantRoute(s.deleteFlow))
 	s.r.Get("/v1/queues", s.tenantRoute(s.listQueues))
 	s.r.Post("/v1/queues", s.tenantRoute(s.saveQueue))
+	s.r.Get("/v1/queues/candidates", s.tenantRoute(s.listQueueCandidates))
 	s.r.Put("/v1/queues/{queueID}", s.tenantRoute(s.saveQueue))
 	s.r.Delete("/v1/queues/{queueID}", s.tenantRoute(s.deleteQueue))
 	s.r.Put("/v1/queues/{queueID}/members/{extensionID}", s.tenantRoute(s.setQueueMember))

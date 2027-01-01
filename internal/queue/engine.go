@@ -43,6 +43,7 @@ type call struct {
 	memberChannel string    // connected
 	memberMissing bool      // not listed by the last sweep
 	left          bool      // the caller left the application unasked, or was transferred
+	handedOver    bool      // the member's place was taken by a transfer
 	noOffer       bool      // could not be pulled back; wait for it to return
 	check         bool      // still to be matched against Asterisk
 	unsure        bool      // may be talking unnoticed: not rung, timed or judged
@@ -223,6 +224,8 @@ func (e *Engine) handle(ev Event) {
 		e.channelLeft(ev.ID)
 	case ChannelTalking:
 		e.talking(ev.ID)
+	case ChannelReplaced:
+		e.replacedChannel(ev.Old, ev.New)
 	case MemberAnswered:
 		e.answered(ev)
 	case DeviceChanged:
@@ -513,6 +516,38 @@ func (e *Engine) memberGone(c *call, hangUpCaller bool) {
 	if hangUpCaller {
 		e.hangup(c.ChannelID)
 	}
+}
+
+// ---- transfers ----
+
+// replacedChannel moves a connected call to the channel a transfer put in the
+// place of one of its ends. The newcomer is never hung up as a stranger: who it
+// stands in for may be unknown, and it may be talking.
+func (e *Engine) replacedChannel(old string, ch Channel) {
+	for _, c := range e.turns {
+		if c.State != TurnConnected {
+			continue
+		}
+		switch old {
+		case c.memberChannel:
+			c.memberChannel, c.memberMissing = ch.ID, false
+			e.handOver(c)
+		case c.ChannelID:
+			c.ChannelID, c.ChannelName, c.left = ch.ID, ch.Name, false
+			_ = e.save(c)
+		default:
+			continue
+		}
+		e.watch(ch.ID)
+		return
+	}
+}
+
+// handOver frees a member whose place another channel took. The turn lasts as
+// long as the call, which the engine still has to end.
+func (e *Engine) handOver(c *call) {
+	c.handedOver = true
+	e.lastCall[c.AnsweredBy] = e.now()
 }
 
 // ---- answering ----
@@ -813,7 +848,7 @@ func (e *Engine) world() World {
 		if c.held != nil {
 			w.Ringing[c.held.extensionID] = true
 		}
-		if c.State == TurnConnected && c.memberChannel != "" {
+		if c.State == TurnConnected && c.memberChannel != "" && !c.handedOver {
 			w.Ringing[c.AnsweredBy] = true
 		}
 	}
@@ -907,7 +942,7 @@ func (e *Engine) finish(c *call, outcome Outcome) {
 		e.hangup(c.held.channel)
 		c.held = nil
 	}
-	if c.State == TurnConnected && c.AnsweredBy != "" {
+	if c.State == TurnConnected && c.AnsweredBy != "" && !c.handedOver {
 		e.lastCall[c.AnsweredBy] = e.now()
 	}
 	c.State, c.Outcome = TurnEnded, outcome

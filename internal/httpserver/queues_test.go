@@ -442,3 +442,55 @@ func TestExtensionChangesReloadTheQueues(t *testing.T) {
 		t.Errorf("reloads: %d, want %d", engine.reloads, reloads+2)
 	}
 }
+
+// A role with only queues.manage cannot list extensions, so the queue API
+// offers the ones to choose from, of its own tenant only.
+func TestMemberCandidatesAreTheTenantsOwnExtensions(t *testing.T) {
+	w := queueWorld(t)
+	own := w.extensionOf(w.a, "2001")
+	second, _ := w.create(w.alice, w.a, "2002")
+	disabled, _ := w.create(w.alice, w.a, "2003")
+	w.exec(`UPDATE extensions SET enabled=FALSE WHERE id=$1`, disabled)
+	w.exec(`UPDATE extensions SET display_name='Ada' WHERE id=$1`, own)
+	w.exec(`UPDATE extensions SET display_name='Theirs' WHERE id=$1`, w.extensionOf(w.b, "2001"))
+	w.customRole("queuer", "queues.manage")
+	w.customRole("planner", "dialplans.manage")
+	queuer := w.person("queuer@example.test", w.a, "queuer")
+	planner := w.person("planner@example.test", w.a, "planner")
+	agent := w.person("agent@example.test", w.a, "agent")
+	const target = "/v1/queues/candidates"
+
+	w.want(403, queuer, "GET", "/v1/extensions", w.a, "")
+	want := `[{"extensionId":"` + own + `","extension":"2001","name":"Ada"},{"extensionId":"` + second + `","extension":"2002","name":"Desk"}]`
+	if got := strings.TrimSpace(w.want(200, queuer, "GET", target, w.a, "")); got != want {
+		t.Errorf("candidates:\n%s\nwant\n%s", got, want)
+	}
+	if got := w.want(200, w.bob, "GET", target, w.b, ""); !strings.Contains(got, "Theirs") || strings.Contains(got, "Ada") || strings.Contains(got, own) {
+		t.Errorf("tenant b: %s", got)
+	}
+	w.want(403, planner, "GET", target, w.a, "")
+	w.want(403, agent, "GET", target, w.a, "")
+	w.want(403, w.bob, "GET", target, w.a, "")
+	w.want(401, person{}, "GET", target, w.a, "")
+}
+
+func TestQueueMembersAreNamedForThoseWhoManageQueues(t *testing.T) {
+	w := queueWorld(t)
+	own := w.extensionOf(w.a, "2001")
+	w.exec(`UPDATE extensions SET display_name='Ada' WHERE id=$1`, own)
+	w.customRole("queuer", "queues.manage")
+	w.customRole("planner", "dialplans.manage")
+	queuer := w.person("queuer@example.test", w.a, "queuer")
+	planner := w.person("planner@example.test", w.a, "planner")
+
+	if q := w.addQueue(queuer, w.a, "Support", "600", own); q.Members[0].Name != "Ada" || q.Members[0].Extension != "2001" {
+		t.Errorf("created: %+v", q.Members)
+	}
+	if got := w.queues(queuer, w.a)[0].Members[0]; got.Name != "Ada" || got.Extension != "2001" {
+		t.Errorf("listed: %+v", got)
+	}
+	// The flow editor reads queues too, and needs no names.
+	if got := w.want(200, planner, "GET", "/v1/queues", w.a, ""); strings.Contains(got, "Ada") {
+		t.Errorf("named without queues.manage: %s", got)
+	}
+}

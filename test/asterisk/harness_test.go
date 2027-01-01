@@ -127,7 +127,12 @@ type events struct {
 // listen registers the application; calls can reach Stasis() once it returns.
 func listen(t *testing.T, a ari) *events {
 	t.Helper()
-	u := "ws" + strings.TrimPrefix(a.base, "http") + "/ari/events?app=" + app
+	return listenApp(t, a, app)
+}
+
+func listenApp(t *testing.T, a ari, name string) *events {
+	t.Helper()
+	u := "ws" + strings.TrimPrefix(a.base, "http") + "/ari/events?app=" + name
 	auth := base64.StdEncoding.EncodeToString([]byte(secret + ":" + secret))
 	conn, _, err := websocket.DefaultDialer.Dial(u, http.Header{"Authorization": {"Basic " + auth}})
 	if err != nil {

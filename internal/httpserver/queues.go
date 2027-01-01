@@ -67,9 +67,18 @@ func (q queueSettings) apply(c queue.Config) queue.Config {
 type queueMemberView struct {
 	ExtensionID string `json:"extensionId"`
 	Extension   string `json:"extension"`
-	Joined      bool   `json:"joined"`
-	Paused      bool   `json:"paused"`
-	Reachable   bool   `json:"reachable"`
+	// Name is only given to those who may manage queues.
+	Name      string `json:"name,omitempty"`
+	Joined    bool   `json:"joined"`
+	Paused    bool   `json:"paused"`
+	Reachable bool   `json:"reachable"`
+}
+
+// queueCandidate is an extension that may be allowed in a queue.
+type queueCandidate struct {
+	ExtensionID string `json:"extensionId"`
+	Extension   string `json:"extension"`
+	Name        string `json:"name"`
 }
 
 type queueView struct {
@@ -135,7 +144,7 @@ func (s *Server) queueByNumber(ctx context.Context, tenantID, number string) (bo
 	return slices.ContainsFunc(queues, func(q queue.Config) bool { return q.Number == number }), err
 }
 
-func (s *Server) queueViewOf(ctx context.Context, q queue.Config) (queueView, error) {
+func (s *Server) queueViewOf(ctx context.Context, q queue.Config, named bool) (queueView, error) {
 	members, err := s.extensions.QueueMembers(ctx, q.ID)
 	if err != nil {
 		return queueView{}, err
@@ -143,7 +152,11 @@ func (s *Server) queueViewOf(ctx context.Context, q queue.Config) (queueView, er
 	view := queueView{ID: q.ID, queueSettings: settingsOf(q), AllowedExtensionIDs: []string{}, Members: []queueMemberView{}, Live: s.declaresContexts()}
 	for _, m := range members {
 		view.AllowedExtensionIDs = append(view.AllowedExtensionIDs, m.ExtensionID)
-		view.Members = append(view.Members, queueMemberView{ExtensionID: m.ExtensionID, Extension: m.Number, Joined: m.Joined, Paused: m.Paused, Reachable: s.reachable(m.ExtensionID)})
+		member := queueMemberView{ExtensionID: m.ExtensionID, Extension: m.Number, Joined: m.Joined, Paused: m.Paused, Reachable: s.reachable(m.ExtensionID)}
+		if named {
+			member.Name = m.Name
+		}
+		view.Members = append(view.Members, member)
 	}
 	return view, nil
 }
@@ -158,12 +171,32 @@ func (s *Server) listQueues(w http.ResponseWriter, r *http.Request) {
 		s.writeQueueError(w, err)
 		return
 	}
+	named := s.permissionGranted(r.Context(), requestTenant(r), "queues.manage")
 	out := make([]queueView, len(queues))
 	for i, q := range queues {
-		if out[i], err = s.queueViewOf(r.Context(), q); err != nil {
+		if out[i], err = s.queueViewOf(r.Context(), q, named); err != nil {
 			s.writeQueueError(w, err)
 			return
 		}
+	}
+	writeJSON(w, out)
+}
+
+// listQueueCandidates is the member picker: a role that manages queues need not
+// be able to list extensions.
+func (s *Server) listQueueCandidates(w http.ResponseWriter, r *http.Request) {
+	if !s.requirePermission(w, r, "queues.manage") || !s.queueStore(w) {
+		return
+	}
+	// Only enabled ones: no other can be allowed.
+	list, err := s.extensions.ListEnabled(r.Context(), requestTenant(r).Tenant.ID)
+	if err != nil {
+		s.writeQueueError(w, err)
+		return
+	}
+	out := make([]queueCandidate, len(list))
+	for i, e := range list {
+		out[i] = queueCandidate{ExtensionID: e.ID, Extension: e.Number, Name: e.Name}
 	}
 	writeJSON(w, out)
 }
@@ -205,7 +238,7 @@ func (s *Server) saveQueue(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.reloadQueues(r.Context())
-	view, err := s.queueViewOf(r.Context(), saved)
+	view, err := s.queueViewOf(r.Context(), saved, true)
 	if err != nil {
 		s.writeQueueError(w, err)
 		return

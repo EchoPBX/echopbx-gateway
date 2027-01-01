@@ -32,11 +32,12 @@ type Config struct {
 }
 
 // Member is an extension allowed in a queue, with its state in that queue.
-// Number is the extension number; Endpoints are the PJSIP ids of its enabled
+// Number and Name are the extension's; Endpoints are the PJSIP ids of its enabled
 // devices.
 type Member struct {
 	ExtensionID string
 	Number      string
+	Name        string
 	Endpoints   []string
 	Joined      bool
 	Paused      bool
