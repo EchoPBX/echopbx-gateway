@@ -69,6 +69,9 @@ CREATE TABLE public.queue_turns (
     node_id TEXT NOT NULL DEFAULT '',
     fired INTEGER[] NOT NULL DEFAULT '{}',
     answered_by TEXT NOT NULL DEFAULT '',
+    -- The member's end of a connected call, so that it is found again after a
+    -- restart even when the caller's channel has been replaced.
+    member_channel TEXT NOT NULL DEFAULT '',
     -- Empty while the turn is open.
     outcome TEXT NOT NULL DEFAULT '',
     CONSTRAINT queue_turns_queue_fkey

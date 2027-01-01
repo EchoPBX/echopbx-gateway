@@ -5,7 +5,9 @@ package queueroutes
 
 import (
 	"context"
+	"database/sql"
 	"errors"
+	"fmt"
 	"strings"
 
 	"github.com/EchoPBX/echopbx-gateway/internal/dialplan"
@@ -45,12 +47,15 @@ func (r Routes) Entry(ctx context.Context, tenantNumber, flowKey int, blockExten
 // Exits is where the queue block's lines lead.
 func (r Routes) Exits(ctx context.Context, flowID, nodeID string) (queue.Exits, error) {
 	flow, tenantNumber, err := r.flows.FlowAnyTenant(ctx, flowID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return queue.Exits{}, fmt.Errorf("%w: %w", queue.ErrRouteGone, err)
+	}
 	if err != nil {
 		return queue.Exits{}, err
 	}
 	nobody, full, unavailable, back, after, ok := dialplan.QueueExits(tenantNumber, flow.Key, flow.Graph, nodeID)
 	if !ok {
-		return queue.Exits{}, errNoBlock
+		return queue.Exits{}, queue.ErrRouteGone
 	}
 	exits := queue.Exits{Nobody: target(nobody), Full: target(full), Unavailable: target(unavailable), Back: target(back), After: map[int]queue.Target{}}
 	for seconds, to := range after {

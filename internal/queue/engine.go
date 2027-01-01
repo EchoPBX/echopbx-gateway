@@ -27,6 +27,9 @@ var (
 	ErrNotMember = errors.New("extension is not a member of the queue")
 	// ErrStopped is returned by SetMember once Run has returned.
 	ErrStopped = errors.New("queue engine stopped")
+	// ErrRouteGone is wrapped by Routes.Exits when the queue block, or its flow,
+	// is no longer there.
+	ErrRouteGone = errors.New("the queue block is gone")
 )
 
 // call is an open turn with what the engine keeps in memory about it.
@@ -40,14 +43,14 @@ type call struct {
 	talked bool // the branch connected the caller while being pulled back
 	silent bool // music could not be started
 
-	memberChannel string    // connected
-	memberMissing bool      // not listed by the last sweep
-	left          bool      // the caller left the application unasked, or was transferred
-	handedOver    bool      // the member's place was taken by a transfer
-	noOffer       bool      // could not be pulled back; wait for it to return
-	check         bool      // still to be matched against Asterisk
-	unsure        bool      // may be talking unnoticed: not rung, timed or judged
-	unsureUntil   time.Time // when a reconnect's unsure is given up; zero if none
+	missing     bool      // an end of the connected call was not listed by the last sweep
+	gone        bool      // the queue block or its flow is no longer there
+	left        bool      // the caller left the application unasked, or was transferred
+	handedOver  bool      // the member's place was taken by a transfer
+	noOffer     bool      // could not be pulled back; wait for it to return
+	check       bool      // still to be matched against Asterisk
+	unsure      bool      // may be talking unnoticed: not rung, timed or judged
+	unsureUntil time.Time // when a reconnect's unsure is given up; zero if none
 }
 
 // leg is one ringing (or held) call to a member's endpoint.
@@ -376,7 +379,7 @@ func (e *Engine) reject(c *call, outcome Outcome, to Target) {
 // replaced ends the turn of a channel that has entered somewhere else.
 func (e *Engine) replaced(c *call) {
 	if c.State == TurnConnected {
-		member := c.memberChannel
+		member := c.MemberChannel
 		e.finish(c, OutcomeAnswered)
 		if member != "" {
 			e.hangup(member)
@@ -410,8 +413,8 @@ func (e *Engine) returned(c *call, ch Channel) {
 	if c.State == TurnConnected {
 		// Taken out of the bridge, by a redirect of ours that came late: put
 		// the two back together.
-		member := &leg{turnID: c.ID, queueID: c.QueueID, extensionID: c.AnsweredBy, channel: c.memberChannel}
-		c.memberChannel = ""
+		member := &leg{turnID: c.ID, queueID: c.QueueID, extensionID: c.AnsweredBy, channel: c.MemberChannel}
+		c.MemberChannel = ""
 		if member.channel != "" {
 			e.connect(c, member)
 			return
@@ -489,7 +492,7 @@ func (e *Engine) channelGone(id string) {
 		return
 	}
 	for _, c := range e.turns {
-		if c.State == TurnConnected && c.memberChannel == id {
+		if c.State == TurnConnected && c.MemberChannel == id {
 			e.memberGone(c, !c.left)
 			return
 		}
@@ -498,7 +501,7 @@ func (e *Engine) channelGone(id string) {
 
 func (e *Engine) callerGone(c *call, outcome Outcome) {
 	if c.State == TurnConnected {
-		member := c.memberChannel
+		member := c.MemberChannel
 		e.finish(c, OutcomeAnswered)
 		if member != "" {
 			e.hangup(member)
@@ -529,9 +532,10 @@ func (e *Engine) replacedChannel(old string, ch Channel) {
 			continue
 		}
 		switch old {
-		case c.memberChannel:
-			c.memberChannel, c.memberMissing = ch.ID, false
+		case c.MemberChannel:
+			c.MemberChannel, c.missing = ch.ID, false
 			e.handOver(c)
+			_ = e.save(c)
 		case c.ChannelID:
 			c.ChannelID, c.ChannelName, c.left = ch.ID, ch.Name, false
 			_ = e.save(c)
@@ -546,8 +550,10 @@ func (e *Engine) replacedChannel(old string, ch Channel) {
 // handOver frees a member whose place another channel took. The turn lasts as
 // long as the call, which the engine still has to end.
 func (e *Engine) handOver(c *call) {
-	c.handedOver = true
-	e.lastCall[c.AnsweredBy] = e.now()
+	if !c.handedOver {
+		c.handedOver = true
+		e.lastCall[c.AnsweredBy] = e.now()
+	}
 }
 
 // ---- answering ----
@@ -556,7 +562,7 @@ func (e *Engine) answered(ev MemberAnswered) {
 	l, ok := e.legs[ev.AttemptID]
 	if !ok {
 		for _, c := range e.turns {
-			if c.memberChannel == ev.ChannelID || (c.held != nil && c.held.channel == ev.ChannelID) {
+			if c.MemberChannel == ev.ChannelID || (c.held != nil && c.held.channel == ev.ChannelID) {
 				return // delivered twice
 			}
 		}
@@ -604,7 +610,7 @@ func (e *Engine) connect(c *call, l *leg) {
 		e.startMusic(c)
 		return
 	}
-	c.State, c.AnsweredBy, c.memberChannel = TurnConnected, l.extensionID, l.channel
+	c.State, c.AnsweredBy, c.MemberChannel = TurnConnected, l.extensionID, l.channel
 	_ = e.save(c)
 }
 
@@ -848,7 +854,7 @@ func (e *Engine) world() World {
 		if c.held != nil {
 			w.Ringing[c.held.extensionID] = true
 		}
-		if c.State == TurnConnected && c.memberChannel != "" && !c.handedOver {
+		if c.State == TurnConnected && c.MemberChannel != "" && !c.handedOver {
 			w.Ringing[c.AnsweredBy] = true
 		}
 	}
@@ -967,7 +973,7 @@ func (e *Engine) eject(c *call, outcome Outcome) {
 
 func (e *Engine) sendExit(c *call, to Target) {
 	switch {
-	case !c.haveExits:
+	case !c.haveExits || c.gone:
 		e.continueTo(c.ChannelID, Target{}, nil)
 	case to == (Target{}):
 		e.hangup(c.ChannelID)
@@ -984,11 +990,17 @@ func (e *Engine) refreshExits(c *call) error {
 	ctx, cancel := e.callContext()
 	defer cancel()
 	exits, err := e.routes.Exits(ctx, c.FlowID, c.NodeID)
+	if errors.Is(err, ErrRouteGone) {
+		// For good: what was read before may name other blocks by now. Every
+		// exit is the dialplan's own; only the way back stays the same.
+		c.exits, c.haveExits, c.gone = Exits{Back: c.exits.Back}, true, true
+		return nil
+	}
 	if err != nil {
 		e.log.Warn("read queue exits", zap.Error(err)) // keep what we have
 		return err
 	}
-	c.exits, c.haveExits = exits, true
+	c.exits, c.haveExits, c.gone = exits, true, false
 	return nil
 }
 

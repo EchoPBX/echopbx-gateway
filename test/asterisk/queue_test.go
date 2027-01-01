@@ -116,7 +116,8 @@ func (s *switchboard) addQueue(change func(*queue.Config), members ...string) qu
 	for _, id := range ids {
 		must(s.t, s.repo.SetMemberState(ctx, q.ID, id, true, false, 0))
 	}
-	s.numbers = append(s.numbers, q.Number)
+	// The phone codes are published one by one with the number, in no order.
+	s.numbers = append(s.numbers, q.Number, "*0*1*"+q.Number, "*0*2*"+q.Number, "*0*3*"+q.Number)
 	return q
 }
 
@@ -578,7 +579,13 @@ func TestPhoneCodeJoins(t *testing.T) {
 	code := func(account, number, want string) {
 		t.Helper()
 		c := s.dial(t, account, number)
-		eventually(t, number+" to be handled", func() bool { return s.member(q.ID, "2001") == want })
+		deadline := time.Now().Add(patience)
+		for s.member(q.ID, "2001") != want {
+			if time.Now().After(deadline) {
+				t.Fatalf("%s from %s: member is %q, want %q; PBX channels %+v", number, account, s.member(q.ID, "2001"), want, s.pbx.channels(t))
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
 		eventually(t, "the code call to be ended by the PBX", func() bool {
 			return !slices.ContainsFunc(s.phone.channels(t), func(x channel) bool { return x.ID == c.ID })
 		})
@@ -602,15 +609,15 @@ func TestMemberHoldAndBlindTransferKeepTheCallerConnected(t *testing.T) {
 	s.bridged(got.Channel)
 	member := s.phoneRings("2001")
 
-	redirect := func(context string) {
+	redirect := func(context, exten string) {
 		t.Helper()
-		res := amiAction(t, s.phoneAMI, "Action", "Redirect", "Channel", member.Name, "Context", context, "Exten", "s", "Priority", "1")
+		res := amiAction(t, s.phoneAMI, "Action", "Redirect", "Channel", member.Name, "Context", context, "Exten", exten, "Priority", "1")
 		if res["Response"] != "Success" {
 			t.Fatalf("redirect to %s: %v", context, res)
 		}
 	}
 	from := phoneApp.mark()
-	redirect("hold")
+	redirect("hold", "s")
 	phoneApp.wait(t, from, "the member's phone in the application", about("StasisStart", member.ID))
 	path := "/channels/" + url.PathEscape(member.ID) + "/hold"
 	s.phone.call(t, "POST", path, nil, nil)
@@ -619,7 +626,7 @@ func TestMemberHoldAndBlindTransferKeepTheCallerConnected(t *testing.T) {
 	eventually(t, "the caller to be off hold", func() bool { return !s.music.playing(got.Channel) })
 	s.turn("connected")
 
-	redirect("transfer")
+	redirect("transfer", "101")
 	// Asterisk puts a channel of its own in the member's place.
 	standIn := func() string {
 		other := s.bridged(got.Channel)
@@ -665,7 +672,7 @@ func TestCallerBlindTransferKeepsTheMemberConnected(t *testing.T) {
 			name = c.Name
 		}
 	}
-	if res := amiAction(t, s.phoneAMI, "Action", "Redirect", "Channel", name, "Context", "transfer", "Exten", "s", "Priority", "1"); res["Response"] != "Success" {
+	if res := amiAction(t, s.phoneAMI, "Action", "Redirect", "Channel", name, "Context", "transfer", "Exten", "101", "Priority", "1"); res["Response"] != "Success" {
 		t.Fatalf("redirect: %v", res)
 	}
 	eventually(t, "the member to be transferred", func() bool {
@@ -687,6 +694,102 @@ func TestCallerBlindTransferKeepsTheMemberConnected(t *testing.T) {
 	s.quiet("2001")
 	if ended := s.turn("ended"); ended.Outcome != "answered" {
 		t.Errorf("outcome %q", ended.Outcome)
+	}
+}
+
+// phoneName is the name, on the phone Asterisk, of one of its channels.
+func (s *switchboard) phoneName(id string) string {
+	s.t.Helper()
+	for _, c := range s.phone.channels(s.t) {
+		if c.ID == id {
+			return c.Name
+		}
+	}
+	s.t.Fatalf("no phone channel %s", id)
+	return ""
+}
+
+// blindTransfer has a phone transfer its call to a PBX number.
+func (s *switchboard) blindTransfer(phoneChannel, number string) {
+	s.t.Helper()
+	res := amiAction(s.t, s.phoneAMI, "Action", "Redirect", "Channel", s.phoneName(phoneChannel), "Context", "transfer", "Exten", number, "Priority", "1")
+	if res["Response"] != "Success" {
+		s.t.Fatalf("transfer to %s: %v", number, res)
+	}
+}
+
+// talksTo2002 reports whether a PBX channel is bridged to 2002's phone, directly
+// or through the channel pair a transfer made, followed to its far end.
+func (s *switchboard) talksTo2002(id string) bool {
+	s.t.Helper()
+	var bridges []struct {
+		Channels []string `json:"channels"`
+	}
+	s.pbx.call(s.t, "GET", "/bridges", nil, &bridges)
+	names, ids := map[string]string{}, map[string]string{}
+	for _, c := range s.pbx.channels(s.t) {
+		names[c.ID], ids[c.Name] = c.Name, c.ID
+	}
+	peer := func(id string) string {
+		for _, b := range bridges {
+			if len(b.Channels) == 2 && slices.Contains(b.Channels, id) {
+				if b.Channels[0] == id {
+					return b.Channels[1]
+				}
+				return b.Channels[0]
+			}
+		}
+		return ""
+	}
+	other := peer(id)
+	if near, ok := strings.CutSuffix(names[other], ";1"); ok {
+		other = peer(ids[near+";2"])
+	}
+	return strings.HasPrefix(names[other], "PJSIP/echopbx_2002-")
+}
+
+// A transfer to a phone or back into a queue, by either end of a queue call.
+func TestBlindTransferToAPhoneOrAQueue(t *testing.T) {
+	for _, tc := range []struct{ name, by, number string }{
+		{"member to a phone", "member", "102"},
+		{"caller to a phone", "caller", "102"},
+		{"member back to the queue", "member", "600"},
+		{"caller to the queue", "caller", "600"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newSwitchboard(t)
+			s.addQueue(nil, "2001", "2002")
+			s.run()
+			s.answers(t, "echopbx_2002", "never")
+
+			phone := s.dial(t, "caller", "600")
+			got := s.turn("connected")
+			member := s.bridged(got.Channel)
+			transferrer, stays := s.phoneRings("2001").ID, got.Channel
+			if tc.by == "caller" {
+				transferrer, stays = phone.ID, member
+			}
+			s.quiet("2002") // it stopped ringing when 2001 answered
+			// Only 2002 takes what comes next.
+			s.answers(t, "echopbx_2002", "")
+			s.answers(t, "echopbx_2001", "never")
+			s.blindTransfer(transferrer, tc.number)
+
+			eventually(t, "the one who stayed to reach 2002", func() bool { return s.talksTo2002(stays) })
+			time.Sleep(12 * time.Second) // past the sweep
+			if s.channelName(stays) == "" || !s.talksTo2002(stays) {
+				t.Fatalf("cut off after the transfer; turns %+v", s.turns())
+			}
+
+			// 2002 hangs up, which ends the call for the one who stayed.
+			for _, c := range s.phone.channelsOf(t, "echopbx_2002") {
+				s.hangup(t, c)
+			}
+			eventually(t, "the one who stayed to be released", func() bool { return s.channelName(stays) == "" })
+			eventually(t, "every turn to end as answered", func() bool {
+				return !slices.ContainsFunc(s.turns(), func(r turnRow) bool { return r.State != "ended" || r.Outcome != "answered" })
+			})
+		})
 	}
 }
 

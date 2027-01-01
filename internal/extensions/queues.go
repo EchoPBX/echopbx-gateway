@@ -164,12 +164,12 @@ func (r *Repository) SaveTurn(ctx context.Context, t queue.Turn) error {
 	for i, v := range t.Fired {
 		fired[i] = int64(v)
 	}
-	result, err := r.db.ExecContext(ctx, `INSERT INTO queue_turns(id,tenant_id,queue_id,channel_id,channel_name,caller,priority,arrived_at,state,flow_id,node_id,fired,answered_by,outcome)
-		VALUES($1::uuid,$2::uuid,$3::uuid,$4,$5,$6,$7,$8,$9,$10,$11,$12::integer[],$13,$14)
+	result, err := r.db.ExecContext(ctx, `INSERT INTO queue_turns(id,tenant_id,queue_id,channel_id,channel_name,caller,priority,arrived_at,state,flow_id,node_id,fired,answered_by,outcome,member_channel)
+		VALUES($1::uuid,$2::uuid,$3::uuid,$4,$5,$6,$7,$8,$9,$10,$11,$12::integer[],$13,$14,$15)
 		ON CONFLICT (id) DO UPDATE SET channel_id=EXCLUDED.channel_id,channel_name=EXCLUDED.channel_name,caller=EXCLUDED.caller,priority=EXCLUDED.priority,
-			state=EXCLUDED.state,flow_id=EXCLUDED.flow_id,node_id=EXCLUDED.node_id,fired=EXCLUDED.fired,answered_by=EXCLUDED.answered_by,outcome=EXCLUDED.outcome
+			state=EXCLUDED.state,flow_id=EXCLUDED.flow_id,node_id=EXCLUDED.node_id,fired=EXCLUDED.fired,answered_by=EXCLUDED.answered_by,outcome=EXCLUDED.outcome,member_channel=EXCLUDED.member_channel
 		WHERE queue_turns.tenant_id=EXCLUDED.tenant_id AND queue_turns.queue_id=EXCLUDED.queue_id`,
-		t.ID, t.TenantID, t.QueueID, t.ChannelID, t.ChannelName, t.Caller, t.Priority, t.ArrivedAt, string(t.State), t.FlowID, t.NodeID, fired, t.AnsweredBy, string(t.Outcome))
+		t.ID, t.TenantID, t.QueueID, t.ChannelID, t.ChannelName, t.Caller, t.Priority, t.ArrivedAt, string(t.State), t.FlowID, t.NodeID, fired, t.AnsweredBy, string(t.Outcome), t.MemberChannel)
 	if err != nil {
 		return noRowsForBadID(err)
 	}
@@ -178,7 +178,7 @@ func (r *Repository) SaveTurn(ctx context.Context, t queue.Turn) error {
 
 // OpenTurns lists every turn that has not ended, across tenants, oldest first.
 func (r *Repository) OpenTurns(ctx context.Context) ([]queue.Turn, error) {
-	rows, err := r.db.QueryContext(ctx, `SELECT id::text,tenant_id::text,queue_id::text,channel_id,channel_name,caller,priority,arrived_at,state,flow_id,node_id,fired,answered_by,outcome
+	rows, err := r.db.QueryContext(ctx, `SELECT id::text,tenant_id::text,queue_id::text,channel_id,channel_name,caller,priority,arrived_at,state,flow_id,node_id,fired,answered_by,outcome,member_channel
 		FROM queue_turns WHERE state<>'ended' ORDER BY arrived_at,id`)
 	if err != nil {
 		return nil, err
@@ -189,7 +189,7 @@ func (r *Repository) OpenTurns(ctx context.Context) ([]queue.Turn, error) {
 		var t queue.Turn
 		var state, outcome string
 		var fired pq.Int64Array
-		if err := rows.Scan(&t.ID, &t.TenantID, &t.QueueID, &t.ChannelID, &t.ChannelName, &t.Caller, &t.Priority, &t.ArrivedAt, &state, &t.FlowID, &t.NodeID, &fired, &t.AnsweredBy, &outcome); err != nil {
+		if err := rows.Scan(&t.ID, &t.TenantID, &t.QueueID, &t.ChannelID, &t.ChannelName, &t.Caller, &t.Priority, &t.ArrivedAt, &state, &t.FlowID, &t.NodeID, &fired, &t.AnsweredBy, &outcome, &t.MemberChannel); err != nil {
 			return nil, err
 		}
 		t.State, t.Outcome = queue.TurnState(state), queue.Outcome(outcome)

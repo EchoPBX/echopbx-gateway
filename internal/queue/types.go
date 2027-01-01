@@ -84,5 +84,7 @@ type Turn struct {
 	NodeID      string
 	Fired       []int
 	AnsweredBy  string
-	Outcome     Outcome
+	// MemberChannel is the member's end of a connected call.
+	MemberChannel string
+	Outcome       Outcome
 }

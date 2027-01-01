@@ -78,7 +78,7 @@ func (f *fakePBX) Connect(_ context.Context, caller, member string) error {
 	if f.connectErr != nil {
 		return f.connectErr
 	}
-	f.peers[caller] = member
+	f.peers[caller], f.peers[member] = member, caller
 	return nil
 }
 func (f *fakePBX) Continue(_ context.Context, ch string, to Target, vars map[string]string) error {
@@ -1219,6 +1219,7 @@ func (h *harness) memberDropped(l ringLeg) {
 	h.pbx.do(func() {
 		delete(h.pbx.channels, l.channel)
 		delete(h.pbx.peers, "c1")
+		delete(h.pbx.peers, l.channel)
 	})
 }
 

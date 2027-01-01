@@ -105,15 +105,20 @@ func TestEntryAndExitsComeFromTheSavedFlow(t *testing.T) {
 		}
 	}
 
-	if _, err := routes.Exits(ctx, flow.ID, "gone"); err == nil {
-		t.Error("exits of a block that is not there")
+	if _, err := routes.Exits(ctx, flow.ID, "gone"); !errors.Is(err, queue.ErrRouteGone) {
+		t.Errorf("exits of a block that is not there: %v", err)
 	}
 	if err := repo.DeleteFlow(ctx, other.ID, flow.ID); err != nil {
 		t.Fatal(err)
 	}
 	for _, id := range []string{flow.ID, "not-an-id"} {
-		if _, err := routes.Exits(ctx, id, node); !errors.Is(err, sql.ErrNoRows) {
+		if _, err := routes.Exits(ctx, id, node); !errors.Is(err, queue.ErrRouteGone) || !errors.Is(err, sql.ErrNoRows) {
 			t.Errorf("exits of flow %q: %v", id, err)
 		}
+	}
+	// A database that cannot be read says nothing about the block.
+	_ = repo.Close()
+	if _, err := routes.Exits(ctx, flow.ID, node); err == nil || errors.Is(err, queue.ErrRouteGone) {
+		t.Errorf("exits with no database: %v", err)
 	}
 }

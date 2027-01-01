@@ -122,7 +122,9 @@ Config:  ` + cfgPath + `
 		srv.SetQueueEngine(queues)
 	}
 	go ariClient.Run(ctx)
-	go amiClient.Run(ctx)
+	// AMI outlives ctx: the queues may still be pulling a caller back.
+	amiCtx, stopAMI := context.WithCancel(context.Background())
+	go amiClient.Run(amiCtx)
 	go dbProbe.Run(ctx)
 	// Aside, so that Asterisk Realtime being down neither delays nor fails startup.
 	go srv.ResyncLines(ctx, 5*time.Second)
@@ -175,6 +177,7 @@ Config:  ` + cfgPath + `
 	ariClient.Close()
 	// Lets the sounds it is playing finish their own calls.
 	waitQueues()
+	stopAMI()
 
 	ctxTimeout, cancel2 := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel2()

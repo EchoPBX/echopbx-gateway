@@ -291,15 +291,12 @@ func (e *Engine) peer(channel string) (string, error) {
 }
 
 func (e *Engine) reconcile(c *call, channels map[string]Channel) error {
-	caller, ok := channels[c.ChannelID]
-	if !ok {
+	if c.State == TurnConnected {
+		return e.reconcileConnected(c, channels)
+	}
+	if _, ok := channels[c.ChannelID]; !ok {
 		e.callerGone(c, OutcomeLost)
 		return nil
-	}
-	if c.State == TurnConnected {
-		if _, ok := channels[c.memberChannel]; ok {
-			return nil
-		}
 	}
 	peer, err := e.peer(c.ChannelID)
 	if err != nil {
@@ -307,20 +304,6 @@ func (e *Engine) reconcile(c *call, channels map[string]Channel) error {
 	}
 	if member, ok := channels[peer]; ok && member.Vars["attempt"] != "" {
 		e.reattach(c, member)
-		return nil
-	}
-	if c.State == TurnConnected {
-		// Someone a transfer put in the member's place.
-		if _, ok := channels[peer]; ok && caller.InStasis {
-			c.memberChannel = peer
-			e.handOver(c)
-			e.watch(peer)
-			e.watch(c.ChannelID)
-			return nil
-		}
-		// The member is gone. A caller still in the application with nobody to
-		// talk to is hung up; any other was transferred.
-		e.memberGone(c, caller.InStasis && peer == "")
 		return nil
 	}
 	switch c.State {
@@ -350,13 +333,68 @@ func (e *Engine) reconcile(c *call, channels map[string]Channel) error {
 
 // reattach adopts a member found in the caller's bridge.
 func (e *Engine) reattach(c *call, member Channel) {
-	c.State, c.memberChannel, c.held, c.talked = TurnConnected, member.ID, nil, false
+	c.State, c.MemberChannel, c.held, c.talked = TurnConnected, member.ID, nil, false
 	if c.AnsweredBy == "" {
 		if m := e.memberByEndpoint(c.QueueID, endpointOf(member.Name)); m != nil {
 			c.AnsweredBy = m.ExtensionID
 		}
 	}
 	_ = e.save(c)
+}
+
+// reconcileConnected matches a connected call with both ends of its bridge. A
+// blind transfer may have gone unheard: the one who stayed is then bridged to a
+// channel standing in for the one who left.
+func (e *Engine) reconcileConnected(c *call, channels map[string]Channel) error {
+	caller, hasCaller := channels[c.ChannelID]
+	member, hasMember := channels[c.MemberChannel]
+	var callerPeer, memberPeer string
+	var err error
+	if hasCaller {
+		if callerPeer, err = e.peer(c.ChannelID); err != nil {
+			return err
+		}
+	}
+	if hasMember {
+		if memberPeer, err = e.peer(c.MemberChannel); err != nil {
+			return err
+		}
+	}
+	if standIn, ok := channels[memberPeer]; ok && member.InStasis && callerPeer == "" && standIn.ID != c.ChannelID {
+		c.ChannelID, c.ChannelName, c.left = standIn.ID, standIn.Name, false
+		_ = e.save(c)
+		e.watch(standIn.ID)
+		e.watch(c.MemberChannel)
+		return nil
+	}
+	if standIn, ok := channels[callerPeer]; ok && caller.InStasis && memberPeer == "" && standIn.ID != c.MemberChannel {
+		if standIn.Vars["attempt"] != "" {
+			e.reattach(c, standIn)
+			return nil
+		}
+		c.MemberChannel = standIn.ID
+		e.handOver(c)
+		_ = e.save(c)
+		e.watch(standIn.ID)
+		e.watch(c.ChannelID)
+		return nil
+	}
+	switch {
+	case !hasCaller:
+		// A member no longer in the application was transferred: leave them.
+		if hasMember && !member.InStasis {
+			c.MemberChannel = ""
+		}
+		e.callerGone(c, OutcomeLost)
+		delete(channels, member.ID) // not also hung up as an orphan
+	case !hasMember:
+		// A caller still in the application with nobody to talk to is hung up;
+		// any other was transferred.
+		e.memberGone(c, !c.left && caller.InStasis && callerPeer == "")
+	case member.Vars["attempt"] == "":
+		c.handedOver = true // not a phone we rang: the member left before
+	}
+	return nil
 }
 
 // unpark serves callers who arrived while their turns were unread.
@@ -383,7 +421,7 @@ func (e *Engine) hangUpOrphans(channels map[string]Channel) {
 		keep[l.channel] = true
 	}
 	for _, c := range e.turns {
-		keep[c.memberChannel] = true
+		keep[c.MemberChannel] = true
 		if c.held != nil {
 			keep[c.held.channel] = true
 		}
@@ -468,15 +506,22 @@ func (e *Engine) sweep() {
 				continue
 			}
 		}
-		switch {
-		case !exists(c.ChannelID):
-			e.callerGone(c, OutcomeAbandoned)
-		case c.State == TurnConnected && c.memberChannel != "" && !exists(c.memberChannel):
-			// Twice, so that a transfer's events have been heard first.
-			if c.memberMissing {
-				e.memberGone(c, !c.left && channels[c.ChannelID].InStasis)
+		if c.State == TurnConnected {
+			if exists(c.ChannelID) && (c.MemberChannel == "" || exists(c.MemberChannel)) {
+				c.missing = false
+				continue
 			}
-			c.memberMissing = true
+			// Twice, so that a transfer's events have been heard first.
+			if c.missing {
+				if err := e.reconcileConnected(c, channels); err != nil {
+					e.log.Warn("match turn", zap.String("turn", c.ID), zap.Error(err))
+				}
+			}
+			c.missing = true
+			continue
+		}
+		if !exists(c.ChannelID) {
+			e.callerGone(c, OutcomeAbandoned)
 		}
 	}
 }

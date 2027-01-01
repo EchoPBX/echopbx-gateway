@@ -310,6 +310,7 @@ func TestOpenTurnsSurvive(t *testing.T) {
 	ended.Outcome = queue.OutcomeAnswered
 	// Arrival order decides the order OpenTurns returns.
 	connected.ArrivedAt = waiting.ArrivedAt.Add(time.Second)
+	connected.MemberChannel = "leg-1"
 	for _, turn := range []queue.Turn{waiting, connected, ended} {
 		if err := d.repo.SaveTurn(ctx, turn); err != nil {
 			t.Fatal(err)
@@ -329,7 +330,7 @@ func TestOpenTurnsSurvive(t *testing.T) {
 	if open[0].ID != waiting.ID || open[0].State != queue.TurnBranch || !slices.Equal(open[0].Fired, []int{1, 2, 3}) {
 		t.Fatalf("waiting turn = %+v", open[0])
 	}
-	if open[1].ID != connected.ID || open[1].State != queue.TurnConnected {
+	if open[1].ID != connected.ID || open[1].State != queue.TurnConnected || open[1].MemberChannel != "leg-1" {
 		t.Fatalf("connected turn = %+v", open[1])
 	}
 	if open[0].FlowID != "flow-1" || open[0].NodeID != "node-1" || open[0].Caller != "8000000001" {
