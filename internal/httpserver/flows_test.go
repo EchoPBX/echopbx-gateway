@@ -48,15 +48,40 @@ func TestAnOutsideLineCanRingAFlow(t *testing.T) {
 	if got := w.rows("echopbx-t001-inbound", user); got != "Set GROUP(echopbx-line)="+user+"\nGoto echopbx-t001-flows,f1,1\nHangup" {
 		t.Errorf("inbound rows: %q", got)
 	}
-	// Taking the number away would leave the line ringing nothing.
+	// Deleting the flow would leave the line ringing nothing.
 	id := w.value(`SELECT id::text FROM call_flows`)
 	w.want(409, w.alice, "DELETE", "/v1/call-flows/"+id, w.a, "")
-	w.want(409, w.alice, "PUT", "/v1/call-flows/"+id, w.a, flowBody("Sales", "601", ringGraph))
+	// A new number takes its lines with it.
+	w.want(200, w.alice, "PUT", "/v1/call-flows/"+id, w.a, flowBody("Sales", "601", ringGraph))
+	if got := w.value(`SELECT inbound_number FROM sip_trunks WHERE name='Main'`); got != "601" {
+		t.Errorf("the line rings %q", got)
+	}
+	if got := w.rows("echopbx-t001-inbound", user); !strings.Contains(got, "Goto echopbx-t001-flows,") {
+		t.Errorf("inbound rows after the renumber: %q", got)
+	}
+}
+
+func TestALineCanWaitForItsDestination(t *testing.T) {
+	w := lineWorld(t)
+	w.want(201, w.alice, "POST", "/v1/sip-trunks", w.a, `{"name":"Main","provider":"pstn","inboundNumber":""}`)
+	user := w.value(`SELECT auth_username FROM sip_trunks WHERE name='Main'`)
+	if got := w.rows("echopbx-t001-inbound", user); strings.Contains(got, "Dial") || strings.Contains(got, "Goto") {
+		t.Errorf("a line with no destination rings something: %q", got)
+	}
+	id := w.value(`SELECT id::text FROM sip_trunks WHERE name='Main'`)
+	w.addFlow(w.a, "Sales", "600", ringGraph)
+	w.want(204, w.alice, "PUT", "/v1/sip-trunks/"+id, w.a, `{"name":"Main","inboundNumber":"600"}`)
+	w.want(204, w.alice, "PUT", "/v1/sip-trunks/"+id, w.a, `{"name":"Main","inboundNumber":""}`)
+	if got := w.rows("echopbx-t001-inbound", user); strings.Contains(got, "Goto") {
+		t.Errorf("still goes to the flow: %q", got)
+	}
 }
 
 func TestAFlowNumberIsNobodyElses(t *testing.T) {
 	w := lineWorld(t)
-	w.want(409, w.alice, "POST", "/v1/call-flows", w.a, flowBody("Clash", "2001", ringGraph))
+	if got := w.want(409, w.alice, "POST", "/v1/call-flows", w.a, flowBody("Clash", "2001", ringGraph)); !strings.Contains(got, "2001 is an extension") {
+		t.Errorf("does not say what has the number: %q", got)
+	}
 	w.addFlow(w.a, "Sales", "600", ringGraph)
 	w.want(409, w.alice, "POST", "/v1/call-flows", w.a, flowBody("Other", "600", ringGraph))
 	w.want(409, w.alice, "POST", "/v1/extensions", w.a, `{"number":"600","name":"Desk"}`)

@@ -323,8 +323,7 @@ func TestLineCredentialsIgnoreClientInput(t *testing.T) {
 	for _, extra := range []string{`"sipDomain":"sip.example.test"`, `"outboundProxy":"p.example.test"`, `"authType":"ip_acl"`, `"authUsername":"echopbx_2001"`, `"password":"a-long-enough-password"`} {
 		w.want(400, w.alice, "POST", "/v1/sip-trunks", w.a, `{"name":"Front","provider":"pstn","inboundNumber":"2001",`+extra+`}`)
 	}
-	// The destination has to be a routed number of the tenant that stays put.
-	w.want(400, w.alice, "POST", "/v1/sip-trunks", w.a, `{"name":"Front","provider":"pstn"}`)
+	// A destination, when given, has to be a routed number of the tenant that stays put.
 	w.want(400, w.alice, "POST", "/v1/sip-trunks", w.a, `{"name":"Front","provider":"pstn","inboundNumber":"2999"}`)
 	w.want(400, w.alice, "POST", "/v1/sip-trunks", w.a, `{"name":"Front","provider":"pstn","inboundNumber":"_9X."}`)
 	w.want(200, w.alice, "PUT", "/v1/dialplan/echopbx-internal/9", w.a, `{"steps":[{"kind":"goto","context":"echopbx-internal","extension":"2001","priority":"1"}]}`)

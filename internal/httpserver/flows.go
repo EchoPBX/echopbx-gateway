@@ -91,9 +91,6 @@ func (s *Server) saveFlow(w http.ResponseWriter, r *http.Request) {
 			s.writeFlowError(w, err)
 			return
 		}
-		if previous.Number != flow.Number && s.refuseRungFlow(w, r, previous.Number) {
-			return
-		}
 	}
 	for _, node := range flow.Graph.Nodes {
 		for _, number := range node.Extensions {
@@ -128,14 +125,21 @@ func (s *Server) saveFlow(w http.ResponseWriter, r *http.Request) {
 		s.writeFlowError(w, err)
 		return
 	}
-	if taken {
-		http.Error(w, flowNumberTaken, http.StatusConflict)
+	if taken != "" {
+		http.Error(w, flow.Number+" is "+taken+"; give the flow a number of its own", http.StatusConflict)
 		return
 	}
 	saved, err := s.extensions.SaveFlow(r.Context(), tenant.ID, flow)
 	if err != nil {
 		s.writeFlowError(w, err)
 		return
+	}
+	// Lines that rang the old number follow the flow to its new one.
+	if previous.Number != "" && previous.Number != saved.Number {
+		if err := s.moveLines(r.Context(), tenant.ID, previous.Number, saved.Number); err != nil {
+			s.writeFlowError(w, err)
+			return
+		}
 	}
 	view := flowView{CallFlow: saved, Live: s.declaresContexts()}
 	if view.Live {
@@ -203,17 +207,39 @@ func (s *Server) refuseRungFlow(w http.ResponseWriter, r *http.Request, number s
 	return false
 }
 
-// numberTaken reports whether an extension or a dialplan route has a number.
-func (s *Server) numberTaken(ctx context.Context, tenant extensions.Tenant, number string) (bool, error) {
+// moveLines points the lines that ring one number at another.
+func (s *Server) moveLines(ctx context.Context, tenantID, from, to string) error {
+	lines, err := s.extensions.Lines(ctx, tenantID)
+	if err != nil {
+		return err
+	}
+	for _, line := range lines {
+		if line.InboundNumber == from {
+			if err := s.extensions.UpdateLine(ctx, tenantID, line.ID, line.Name, to, 0); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// numberTaken says what already has a number, or nothing when it is free.
+func (s *Server) numberTaken(ctx context.Context, tenant extensions.Tenant, number string) (string, error) {
 	endpoint, _, _, err := s.extensions.ExtensionDevices(ctx, tenant.ID, number)
 	if err != nil || endpoint != "" {
-		return endpoint != "", err
+		if err != nil {
+			return "", err
+		}
+		return "an extension’s number", nil
 	}
 	_, err = s.extensions.GetDialplanRoute(ctx, tenant.ID, s.linePhoneContext(tenant), number)
 	if errors.Is(err, sql.ErrNoRows) {
-		return false, nil
+		return "", nil
 	}
-	return err == nil, err
+	if err != nil {
+		return "", err
+	}
+	return "already routed in your dialplan", nil
 }
 
 // isFlowJump reports whether an Asterisk row sends a number into a flow.
