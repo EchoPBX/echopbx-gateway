@@ -24,6 +24,7 @@ import (
 	"github.com/EchoPBX/echopbx-gateway/internal/linestatus"
 	"github.com/EchoPBX/echopbx-gateway/internal/oidc"
 	"github.com/EchoPBX/echopbx-gateway/internal/secrets"
+	"github.com/EchoPBX/echopbx-gateway/internal/sounds"
 	"github.com/EchoPBX/echopbx-sdk"
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/cors"
@@ -79,6 +80,15 @@ type Server struct {
 	loginAttempts    map[string][]time.Time
 	oidcMu           sync.Mutex
 	oidcStates       map[string]oidcAuthState
+	musicReloader    interface{ ReloadMusic(context.Context) error }
+	// syncMu guards what the sound sync program last reported and what Asterisk
+	// has reloaded since the gateway started. musicReloadMu keeps two reports
+	// from reloading at once.
+	syncMu        sync.Mutex
+	syncReport    sounds.Report
+	syncReportAt  time.Time
+	reloadedMusic string
+	musicReloadMu sync.Mutex
 }
 
 type oidcAuthState struct {
@@ -227,6 +237,7 @@ func (s *Server) routes() {
 	s.r.Put("/v1/queues/{queueID}/members/{extensionID}", s.tenantRoute(s.setQueueMember))
 	s.r.Get("/v1/me/queues", s.tenantRoute(s.listMyQueues))
 	s.r.Put("/v1/me/queues/{queueID}/extensions/{extensionID}", s.tenantRoute(s.setMyQueue))
+	s.soundSyncRoutes()
 	s.r.Get("/v1/sounds", s.tenantRoute(s.listSounds))
 	s.r.Post("/v1/sounds", s.tenantRoute(s.addSound))
 	s.r.Put("/v1/sounds/{soundID}/audio", s.tenantRoute(s.replaceSound))

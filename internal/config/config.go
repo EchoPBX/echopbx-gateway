@@ -92,8 +92,16 @@ type Config struct {
 		TURNCredentialTTLSeconds int                      `yaml:"turn_credential_ttl_seconds"`
 		Credentials              map[string]SIPCredential `yaml:"credentials"`
 	} `yaml:"softphone"`
+	// Sync is for the program that copies the sounds to the Asterisk machine.
+	// Without a token the gateway does not serve it.
+	Sync struct {
+		Token string `yaml:"token"`
+	} `yaml:"sync"`
 	SecretEncryptionKey []byte `yaml:"-"`
 }
+
+// MinSyncToken is the fewest bytes a sync token may have.
+const MinSyncToken = 32
 
 // ICEServer is the subset of RTCPeerConnection ICE server config sent to the browser.
 type ICEServer struct {
@@ -287,6 +295,12 @@ func Load(path string) (*Config, error) {
 			return nil, fmt.Errorf("ECHOPBX_ENCRYPTION_KEY must be a base64-encoded 32-byte key")
 		}
 		c.SecretEncryptionKey = key
+	}
+	if v := os.Getenv("ECHOPBX_SYNC_TOKEN"); v != "" {
+		c.Sync.Token = v
+	}
+	if c.Sync.Token != "" && len(c.Sync.Token) < MinSyncToken {
+		return nil, fmt.Errorf("ECHOPBX_SYNC_TOKEN must be at least %d bytes", MinSyncToken)
 	}
 	if c.HTTP.Bind == "" {
 		c.HTTP.Bind = "127.0.0.1"

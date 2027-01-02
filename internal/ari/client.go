@@ -191,6 +191,17 @@ func (c *Client) ReloadDialplan(ctx context.Context) error {
 	return c.request(ctx, "dialplan reload", http.MethodPut, "/asterisk/modules/pbx_config.so", nil, nil)
 }
 
+// ReloadMusic asks Asterisk to re-read its music-on-hold classes. Like
+// ReloadDialplan, it succeeds without a request in fake mode.
+func (c *Client) ReloadMusic(ctx context.Context) error {
+	if c.fakeEnabled() {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	return c.request(ctx, "music on hold reload", http.MethodPut, "/asterisk/modules/res_musiconhold.so", nil, nil)
+}
+
 func (c *Client) Status() Status {
 	c.mu.RLock()
 	defer c.mu.RUnlock()

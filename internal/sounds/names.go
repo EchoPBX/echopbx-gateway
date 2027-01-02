@@ -24,6 +24,12 @@ func PromptFile(tenant int, id string) string {
 	return tenantDir(tenant) + "/" + hexID(id) + ".wav16"
 }
 
+// TrackFile returns the file path of a music track relative to the music root,
+// e.g. "echopbx-t012-m3/0a1b2c3d000040008000000000000001.wav16".
+func TrackFile(tenant, key int, id string) string {
+	return ClassName(tenant, key) + "/" + hexID(id) + ".wav16"
+}
+
 // ClassName returns the music-on-hold class name for a tenant class key,
 // e.g. "echopbx-t012-m3".
 func ClassName(tenant, key int) string {

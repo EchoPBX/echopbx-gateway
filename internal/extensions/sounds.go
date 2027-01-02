@@ -165,6 +165,53 @@ func (r *Repository) SoundData(ctx context.Context, tenantID, id string) ([]byte
 	return data, noRowsForBadID(err)
 }
 
+// SoundManifest lists the sound files of every tenant, ordered by tenant. A
+// collection without tracks has no class. One query reads it all, so that it is
+// of a single moment, and an error never comes with part of it: what is not
+// listed gets deleted from the Asterisk machine.
+func (r *Repository) SoundManifest(ctx context.Context) (sounds.Manifest, error) {
+	rows, err := r.db.QueryContext(ctx, `SELECT s.id::text,s.sha256,s.bytes,t.number,c.key
+		FROM sounds s JOIN tenants t ON t.id=s.tenant_id LEFT JOIN music_collections c ON c.id=s.collection_id
+		ORDER BY t.number,c.key,s.id`)
+	if err != nil {
+		return sounds.Manifest{}, err
+	}
+	defer rows.Close()
+	out := sounds.Manifest{Prompts: []sounds.File{}, Classes: []sounds.Class{}}
+	for rows.Next() {
+		var f sounds.File
+		var tenant int
+		var key sql.NullInt64
+		if err := rows.Scan(&f.ID, &f.SHA256, &f.Bytes, &tenant, &key); err != nil {
+			return sounds.Manifest{}, err
+		}
+		if !key.Valid {
+			f.Path = sounds.PromptFile(tenant, f.ID)
+			out.Prompts = append(out.Prompts, f)
+			continue
+		}
+		name := sounds.ClassName(tenant, int(key.Int64))
+		if n := len(out.Classes); n == 0 || out.Classes[n-1].Name != name {
+			out.Classes = append(out.Classes, sounds.Class{Name: name})
+		}
+		f.Path = sounds.TrackFile(tenant, int(key.Int64), f.ID)
+		last := &out.Classes[len(out.Classes)-1]
+		last.Files = append(last.Files, f)
+	}
+	if err := rows.Err(); err != nil {
+		return sounds.Manifest{}, err
+	}
+	return out, nil
+}
+
+// SoundDataAnyTenant returns the stored WAV of any tenant's sound. Only the
+// sync program, which serves them all, may be given it.
+func (r *Repository) SoundDataAnyTenant(ctx context.Context, id string) ([]byte, error) {
+	var data []byte
+	err := r.db.QueryRowContext(ctx, `SELECT data FROM sounds WHERE id=$1::uuid`, id).Scan(&data)
+	return data, noRowsForBadID(err)
+}
+
 func (r *Repository) ListCollections(ctx context.Context, tenantID string) ([]Collection, error) {
 	rows, err := r.db.QueryContext(ctx, `SELECT `+collectionColumns+` FROM music_collections c JOIN tenants t ON t.id=c.tenant_id WHERE c.tenant_id=$1::uuid ORDER BY c.name,c.id`, tenantID)
 	if err != nil {

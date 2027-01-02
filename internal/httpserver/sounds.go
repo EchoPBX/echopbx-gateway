@@ -44,7 +44,7 @@ type soundSync struct {
 	Connected bool `json:"connected"`
 }
 
-// Nothing is ready until the sounds reach Asterisk.
+// soundViewOf leaves Ready false; see readySoundView.
 func soundViewOf(s extensions.Sound) soundView {
 	view := soundView{ID: s.ID, Name: s.Name, Kind: s.Kind, CollectionID: s.CollectionID, Seconds: float64(s.Millis) / 1000}
 	if s.Kind == "prompt" {
@@ -127,12 +127,12 @@ func (s *Server) listSounds(w http.ResponseWriter, r *http.Request) {
 	}
 	out := make([]soundView, len(list))
 	for i, sound := range list {
-		out[i] = soundViewOf(sound)
+		out[i] = s.readySoundView(sound)
 	}
 	writeJSON(w, struct {
 		Sounds []soundView `json:"sounds"`
 		Sync   soundSync   `json:"sync"`
-	}{Sounds: out})
+	}{Sounds: out, Sync: soundSync{Connected: s.syncConnected()}})
 }
 
 func (s *Server) addSound(w http.ResponseWriter, r *http.Request) {
@@ -159,7 +159,7 @@ func (s *Server) addSound(w http.ResponseWriter, r *http.Request) {
 		s.writeSoundError(w, err)
 		return
 	}
-	writeJSONStatus(w, http.StatusCreated, soundViewOf(added))
+	writeJSONStatus(w, http.StatusCreated, s.readySoundView(added))
 }
 
 func (s *Server) replaceSound(w http.ResponseWriter, r *http.Request) {
@@ -175,7 +175,7 @@ func (s *Server) replaceSound(w http.ResponseWriter, r *http.Request) {
 		s.writeSoundError(w, err)
 		return
 	}
-	writeJSON(w, soundViewOf(saved))
+	writeJSON(w, s.readySoundView(saved))
 }
 
 func (s *Server) renameSound(w http.ResponseWriter, r *http.Request) {
@@ -191,7 +191,7 @@ func (s *Server) renameSound(w http.ResponseWriter, r *http.Request) {
 		s.writeSoundError(w, err)
 		return
 	}
-	writeJSON(w, soundViewOf(saved))
+	writeJSON(w, s.readySoundView(saved))
 }
 
 // checkSoundRefs refuses a sound name that could reach another tenant's audio:
@@ -345,6 +345,10 @@ func (s *Server) listMusic(w http.ResponseWriter, r *http.Request) {
 	for i, c := range list {
 		out[i] = collectionViewOf(c)
 	}
+	if err := s.markReadyCollections(r.Context(), out); err != nil {
+		s.writeSoundError(w, err)
+		return
+	}
 	writeJSON(w, struct {
 		Collections []collectionView `json:"collections"`
 		HoldMusic   string           `json:"holdMusic"`
@@ -369,7 +373,12 @@ func (s *Server) saveCollection(w http.ResponseWriter, r *http.Request) {
 	if id == "" {
 		status = http.StatusCreated
 	}
-	writeJSONStatus(w, status, collectionViewOf(saved))
+	view := []collectionView{collectionViewOf(saved)}
+	// The change is saved, so failing to tell whether it is ready is no error.
+	if err := s.markReadyCollections(r.Context(), view); err != nil {
+		s.log.Warn("sound readiness failed", zap.Error(err))
+	}
+	writeJSONStatus(w, status, view[0])
 }
 
 func (s *Server) deleteCollection(w http.ResponseWriter, r *http.Request) {

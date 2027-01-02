@@ -231,9 +231,10 @@ func (w *tenantWorld) snapshot() string {
 		(SELECT string_agg(t::text,',' ORDER BY t.id) FROM dialplan_routes t JOIN dialplan_contexts d ON d.name=t.context WHERE d.tenant_id=$1))`, w.b)
 }
 
-// sessionRoutes need no tenant. Every other /v1 route must refuse a tenant the
-// caller does not belong to.
-var sessionRoutes = []string{"/v1/status", "/v1/system/state", "/v1/dev/status", "/v1/info", "/v1/auth/", "/v1/events", "/v1/platform/", "/v1/invite/"}
+// sessionRoutes need no tenant, and /v1/sync/ takes a token instead of a
+// session. Every other /v1 route must refuse a tenant the caller does not belong
+// to.
+var sessionRoutes = []string{"/v1/status", "/v1/system/state", "/v1/dev/status", "/v1/info", "/v1/auth/", "/v1/events", "/v1/platform/", "/v1/invite/", "/v1/sync/"}
 
 func TestEveryTenantRouteRefusesAnotherTenant(t *testing.T) {
 	w := newTenantWorld(t)

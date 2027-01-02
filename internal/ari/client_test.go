@@ -185,3 +185,21 @@ func TestOnConnectRunsAgainAfterAReconnect(t *testing.T) {
 		}
 	}
 }
+
+func TestReloadMusicPutsMusicOnHoldModule(t *testing.T) {
+	var got string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got = r.Method + " " + r.URL.Path
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer srv.Close()
+	if err := newReloadTestClient(t, srv.URL+"/ari", false).ReloadMusic(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if got != "PUT /ari/asterisk/modules/res_musiconhold.so" {
+		t.Fatalf("got %s", got)
+	}
+	if err := newReloadTestClient(t, "", true).ReloadMusic(context.Background()); err != nil {
+		t.Fatalf("fake ARI reload should succeed: %v", err)
+	}
+}
