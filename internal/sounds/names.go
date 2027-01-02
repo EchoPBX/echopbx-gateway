@@ -1,0 +1,45 @@
+// Package sounds holds the naming rules and audio checks shared by the
+// gateway and the sound sync program.
+package sounds
+
+import (
+	"fmt"
+	"strings"
+)
+
+const (
+	promptPrefix = "echopbx/"
+	classPrefix  = "echopbx-"
+)
+
+// PromptName returns the Asterisk sound name for a tenant prompt,
+// e.g. "echopbx/t001/0a1b2c3d000040008000000000000001".
+func PromptName(tenant int, id string) string {
+	return promptPrefix + tenantDir(tenant) + "/" + hexID(id)
+}
+
+// PromptFile returns the file path of a tenant prompt relative to the sound
+// root, e.g. "t001/0a1b2c3d000040008000000000000001.wav16".
+func PromptFile(tenant int, id string) string {
+	return tenantDir(tenant) + "/" + hexID(id) + ".wav16"
+}
+
+// ClassName returns the music-on-hold class name for a tenant class key,
+// e.g. "echopbx-t012-m3".
+func ClassName(tenant, key int) string {
+	return fmt.Sprintf("%st%03d-m%d", classPrefix, tenant, key)
+}
+
+// Reserved reports whether a name belongs to EchoPBX and must not be
+// created or changed by users.
+func Reserved(name string) bool {
+	return strings.HasPrefix(name, promptPrefix) || strings.HasPrefix(name, classPrefix)
+}
+
+func tenantDir(tenant int) string {
+	return fmt.Sprintf("t%03d", tenant)
+}
+
+func hexID(id string) string {
+	return strings.ReplaceAll(id, "-", "")
+}
