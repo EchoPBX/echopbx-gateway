@@ -56,6 +56,11 @@ func (f *fakeProjector) DeleteDialplan(_ context.Context, c, e string) error {
 	return nil
 }
 
+func (f *fakeProjector) SetMohSuggest(_ context.Context, ids []string, class string) error {
+	f.writes = append(f.writes, "moh "+class+" "+strings.Join(ids, ","))
+	return nil
+}
+
 func (f *fakeProjector) ReplaceFlows(context.Context, string, map[string][]dialplan.Application) error {
 	return nil
 }

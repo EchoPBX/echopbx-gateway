@@ -336,7 +336,8 @@ func (s *Server) listMusic(w http.ResponseWriter, r *http.Request) {
 	if !s.mayReadSounds(w, r) {
 		return
 	}
-	list, err := s.extensions.ListCollections(r.Context(), requestTenant(r).Tenant.ID)
+	tenantID := requestTenant(r).Tenant.ID
+	list, err := s.extensions.ListCollections(r.Context(), tenantID)
 	if err != nil {
 		s.writeSoundError(w, err)
 		return
@@ -349,10 +350,78 @@ func (s *Server) listMusic(w http.ResponseWriter, r *http.Request) {
 		s.writeSoundError(w, err)
 		return
 	}
+	holdMusic, err := s.extensions.HoldCollectionID(r.Context(), tenantID)
+	if err != nil {
+		s.writeSoundError(w, err)
+		return
+	}
 	writeJSON(w, struct {
 		Collections []collectionView `json:"collections"`
 		HoldMusic   string           `json:"holdMusic"`
-	}{Collections: out})
+	}{Collections: out, HoldMusic: holdMusic})
+}
+
+// chooseHoldMusic makes one of the tenant's collections the music its phones
+// play on hold, and publishes it to every phone. An empty collectionId goes back
+// to the default. The choice is saved before Asterisk is updated, so a failed
+// update is retried by choosing again.
+func (s *Server) chooseHoldMusic(w http.ResponseWriter, r *http.Request) {
+	if !s.mayChangeSounds(w, r) {
+		return
+	}
+	var input struct {
+		CollectionID string `json:"collectionId"`
+	}
+	if err := decodeJSON(w, r, &input); err != nil {
+		http.Error(w, "invalid request", http.StatusBadRequest)
+		return
+	}
+	tenant := requestTenant(r).Tenant
+	ctx := r.Context()
+	// Held so that the collection cannot be deleted between the check and the
+	// save, as for the queues.
+	s.asteriskMu.Lock()
+	defer s.asteriskMu.Unlock()
+	collectionID, class := "", ""
+	if input.CollectionID != "" {
+		list, err := s.extensions.ListCollections(ctx, tenant.ID)
+		if err != nil {
+			s.writeSoundError(w, err)
+			return
+		}
+		i := slices.IndexFunc(list, func(c extensions.Collection) bool { return strings.EqualFold(c.ID, input.CollectionID) })
+		if i < 0 {
+			http.Error(w, "choose one of your collections", http.StatusBadRequest)
+			return
+		}
+		collectionID, class = list[i].ID, collectionViewOf(list[i]).Class
+		if err := s.checkMusicClass(ctx, tenant.ID, class); err != nil {
+			http.Error(w, strings.TrimPrefix(err.Error(), dialplan.ErrInvalid.Error()+": "), http.StatusBadRequest)
+			return
+		}
+	}
+	if err := s.extensions.SetHoldMusic(ctx, tenant.ID, collectionID); err != nil {
+		s.writeSoundError(w, err)
+		return
+	}
+	if s.realtimeProjector != nil {
+		if err := s.publishHoldMusic(ctx, tenant.ID, class); err != nil {
+			s.log.Warn("publish hold music failed", zap.Error(err))
+			http.Error(w, "saved, but Asterisk could not be updated; choose it again to retry", http.StatusBadGateway)
+			return
+		}
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// publishHoldMusic writes the hold class to each of the tenant's phones. The
+// caller holds asteriskMu.
+func (s *Server) publishHoldMusic(ctx context.Context, tenantID, class string) error {
+	ids, err := s.extensions.PhoneEndpoints(ctx, tenantID)
+	if err != nil {
+		return err
+	}
+	return s.realtimeProjector.SetMohSuggest(ctx, ids, class)
 }
 
 func (s *Server) saveCollection(w http.ResponseWriter, r *http.Request) {

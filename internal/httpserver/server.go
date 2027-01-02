@@ -66,6 +66,7 @@ type Server struct {
 		SyncContexts(context.Context, []string) error
 		DeleteTenantDialplan(context.Context, int) error
 		HasLineAccount(context.Context, string, string, string) (bool, error)
+		SetMohSuggest(context.Context, []string, string) error
 	}
 	dialplanReloader interface{ ReloadDialplan(context.Context) error }
 	// queueEngine is nil until the queues run.
@@ -144,6 +145,7 @@ func (s *Server) SetRealtimeProjector(projector interface {
 	SyncContexts(context.Context, []string) error
 	DeleteTenantDialplan(context.Context, int) error
 	HasLineAccount(context.Context, string, string, string) (bool, error)
+	SetMohSuggest(context.Context, []string, string) error
 }) {
 	s.realtimeProjector = projector
 }
@@ -245,6 +247,7 @@ func (s *Server) routes() {
 	s.r.Patch("/v1/sounds/{soundID}", s.tenantRoute(s.renameSound))
 	s.r.Delete("/v1/sounds/{soundID}", s.tenantRoute(s.deleteSound))
 	s.r.Get("/v1/music", s.tenantRoute(s.listMusic))
+	s.r.Put("/v1/music/hold", s.tenantRoute(s.chooseHoldMusic))
 	s.r.Post("/v1/music", s.tenantRoute(s.saveCollection))
 	s.r.Put("/v1/music/{collectionID}", s.tenantRoute(s.saveCollection))
 	s.r.Delete("/v1/music/{collectionID}", s.tenantRoute(s.deleteCollection))

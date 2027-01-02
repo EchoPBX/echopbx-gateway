@@ -567,3 +567,107 @@ func TestReplaceGeneratedRefusesOtherContextsAndForgedRows(t *testing.T) {
 const (
 	lineA = "8000000001"
 )
+
+func TestProvisionEndpointWritesTheHoldMusicClass(t *testing.T) {
+	state := &fakeState{}
+	p := newTestProjector(t, state)
+	err := p.ProvisionEndpoint(context.Background(), Endpoint{
+		ID: "echopbx_1001", Extension: "1001", Username: "echopbx_1001", Password: "test-secret",
+		Transport: "transport-wss", Context: "echopbx-internal", MohSuggest: "echopbx-t001-m3",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var endpointQuery string
+	for _, query := range state.queries {
+		if strings.Contains(query, "INSERT INTO ps_endpoints") {
+			endpointQuery = query
+		}
+	}
+	if !strings.Contains(endpointQuery, "moh_suggest") || !strings.Contains(endpointQuery, "NULLIF($5,'')") {
+		t.Fatalf("endpoint insert does not write moh_suggest: %q", endpointQuery)
+	}
+	found := false
+	for _, args := range state.args {
+		if len(args) == 5 && args[0].Value == "echopbx_1001" && args[1].Value == "transport-wss" {
+			found = args[4].Value == "echopbx-t001-m3"
+		}
+	}
+	if !found {
+		t.Fatal("endpoint was not written with the hold music class last")
+	}
+}
+
+func TestProvisionEndpointUpdatesTheHoldMusicOfAManagedEndpoint(t *testing.T) {
+	marker := "ECHOPBX_MANAGED=yes"
+	state := &fakeState{marker: &marker}
+	p := newTestProjector(t, state)
+	err := p.ProvisionEndpoint(context.Background(), Endpoint{
+		ID: "echopbx_1001", Extension: "1001", Username: "echopbx_1001", Password: "test-secret",
+		Transport: "transport-wss", Context: "echopbx-internal",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, query := range state.queries {
+		if strings.Contains(query, "INSERT INTO ps_endpoints") && !strings.Contains(query, "moh_suggest=EXCLUDED.moh_suggest") {
+			t.Fatalf("an existing endpoint is not updated with its hold music: %q", query)
+		}
+	}
+}
+
+func TestProvisionLineEndpointNeverWritesHoldMusic(t *testing.T) {
+	state := &fakeState{}
+	p := newTestProjector(t, state)
+	err := p.ProvisionEndpoint(context.Background(), Endpoint{
+		ID: "echopbx_8000000001", Extension: "8000000001", Username: "8000000001", Password: "0123456789abcdef0123456789abcdef",
+		Transport: "transport-udp", Context: "echopbx-t001-inbound", Line: true, MohSuggest: "echopbx-t001-m3",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, query := range state.queries {
+		if strings.Contains(query, "moh_suggest") {
+			t.Fatalf("a line must never get hold music: %q", query)
+		}
+	}
+}
+
+func TestSetMohSuggestWritesOnlyManagedEndpoints(t *testing.T) {
+	state := &fakeState{}
+	p := newTestProjector(t, state)
+	if err := p.SetMohSuggest(context.Background(), []string{"echopbx_2001", "echopbx_2001_sip"}, ""); err != nil {
+		t.Fatal(err)
+	}
+	if state.commits != 1 || state.rollbacks != 0 {
+		t.Fatalf("tx commits=%d rollbacks=%d", state.commits, state.rollbacks)
+	}
+	var updates int
+	for _, query := range state.queries {
+		if strings.Contains(query, "UPDATE ps_endpoints SET moh_suggest=NULLIF($2,'')") {
+			updates++
+			if !strings.Contains(query, "set_var='ECHOPBX_MANAGED=yes'") {
+				t.Errorf("update is not limited to managed endpoints: %q", query)
+			}
+		}
+	}
+	if updates != 2 {
+		t.Fatalf("%d updates; want one per endpoint", updates)
+	}
+	for _, args := range state.args {
+		if len(args) == 2 && (args[0].Value == "echopbx_2001" || args[0].Value == "echopbx_2001_sip") && args[1].Value != "" {
+			t.Errorf("args %v; an empty class clears the column", args)
+		}
+	}
+}
+
+func TestSetMohSuggestWithNoEndpointsWritesNothing(t *testing.T) {
+	state := &fakeState{}
+	p := newTestProjector(t, state)
+	if err := p.SetMohSuggest(context.Background(), nil, "echopbx-t001-m3"); err != nil {
+		t.Fatal(err)
+	}
+	if len(state.queries) != 0 {
+		t.Fatalf("queries %v; want none", state.queries)
+	}
+}

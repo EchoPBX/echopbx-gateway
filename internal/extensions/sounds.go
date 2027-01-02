@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 
+	"github.com/EchoPBX/echopbx-gateway/internal/dialplan"
 	"github.com/EchoPBX/echopbx-gateway/internal/sounds"
 )
 
@@ -247,6 +248,68 @@ func (r *Repository) DeleteCollection(ctx context.Context, tenantID, id string) 
 		return noRowsForBadID(err)
 	}
 	return requireRow(result)
+}
+
+// HoldCollectionID is the collection a tenant plays on hold, or "" for the
+// default music.
+func (r *Repository) HoldCollectionID(ctx context.Context, tenantID string) (string, error) {
+	var id string
+	err := r.db.QueryRowContext(ctx, `SELECT collection_id::text FROM tenant_hold_music WHERE tenant_id=$1::uuid`, tenantID).Scan(&id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	return id, err
+}
+
+// HoldClass is the Asterisk music class of a tenant's hold collection, or "" for
+// the default music.
+func (r *Repository) HoldClass(ctx context.Context, tenantID string) (string, error) {
+	var tenant, key int
+	err := r.db.QueryRowContext(ctx, `SELECT t.number,c.key FROM tenant_hold_music h
+		JOIN music_collections c ON c.tenant_id=h.tenant_id AND c.id=h.collection_id
+		JOIN tenants t ON t.id=h.tenant_id WHERE h.tenant_id=$1::uuid`, tenantID).Scan(&tenant, &key)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	return sounds.ClassName(tenant, key), nil
+}
+
+// SetHoldMusic chooses the collection a tenant plays on hold; "" goes back to the
+// default. It returns sql.ErrNoRows for a collection that is not the tenant's.
+func (r *Repository) SetHoldMusic(ctx context.Context, tenantID, collectionID string) error {
+	if collectionID == "" {
+		_, err := r.db.ExecContext(ctx, `DELETE FROM tenant_hold_music WHERE tenant_id=$1::uuid`, tenantID)
+		return err
+	}
+	result, err := r.db.ExecContext(ctx, `INSERT INTO tenant_hold_music(tenant_id,collection_id)
+		SELECT c.tenant_id,c.id FROM music_collections c WHERE c.tenant_id=$1::uuid AND c.id=$2::uuid
+		ON CONFLICT (tenant_id) DO UPDATE SET collection_id=EXCLUDED.collection_id`, tenantID, collectionID)
+	if err != nil {
+		return noRowsForBadID(err)
+	}
+	return requireRow(result)
+}
+
+// PhoneEndpoints lists the PJSIP endpoints of a tenant's phones: each extension's
+// softphone and its external SIP device.
+func (r *Repository) PhoneEndpoints(ctx context.Context, tenantID string) ([]string, error) {
+	rows, err := r.db.QueryContext(ctx, `SELECT sip_endpoint_id FROM extensions WHERE tenant_id=$1::uuid ORDER BY sip_endpoint_id`, tenantID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]string, 0)
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		out = append(out, id, dialplan.ExternalEndpoint(id))
+	}
+	return out, rows.Err()
 }
 
 // SoundUsers names the flows and Advanced dialplan routes that play a prompt,
