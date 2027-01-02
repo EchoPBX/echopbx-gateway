@@ -567,9 +567,10 @@ func (p *Projector) RevokeEndpoint(ctx context.Context, endpointID, password str
 	return tx.Commit()
 }
 
-// SetMohSuggest sets the hold music class of EchoPBX's own phone endpoints
-// among endpointIDs; an empty class clears it. An ID that is not a managed
-// endpoint is left alone, and so is a line.
+// SetMohSuggest sets the hold music class of the managed endpoints among
+// endpointIDs; an empty class clears it. An ID without the managed marker is
+// left alone. Lines carry the marker too: they are excluded only because the
+// caller, PhoneEndpoints, never lists them.
 func (p *Projector) SetMohSuggest(ctx context.Context, endpointIDs []string, class string) error {
 	if !p.Ready() {
 		return sql.ErrConnDone

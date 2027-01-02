@@ -113,8 +113,8 @@ Routes name the extension and ring every device that is switched on.
   `transport-udp`): the PJSIP transport of external accounts. It must exist in
   `pjsip.conf`.
 
-The Realtime `ps_endpoints` table needs `rtp_symmetric`, `force_rport` and
-`rewrite_contact`, which Asterisk's own schema has.
+The Realtime `ps_endpoints` table needs `rtp_symmetric`, `force_rport`,
+`rewrite_contact` and `moh_suggest`, which Asterisk's own schema has.
 
 A SIP password is given to administrators, and to assigned users who have both
 `calls.register_extension` and `calls.make_call`.

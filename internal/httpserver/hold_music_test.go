@@ -20,6 +20,12 @@ func TestHoldMusicIsPublishedToEveryPhoneOfTheTenant(t *testing.T) {
 	w := queueWorld(t)
 	a := w.extensionOf(w.a, "2001")
 	w.devices(w.alice, w.a, a, `{"externalSipEnabled":true}`)
+	// An outside line is a managed endpoint too, and a vendor's endpoint is not
+	// EchoPBX's at all. Neither may take the hold music of a phone.
+	if _, err := w.rt.Migrator.Exec(`INSERT INTO ps_endpoints (id, set_var, moh_suggest) VALUES ('8000000001','ECHOPBX_MANAGED=yes','keep-line'), ('vendor_phone',NULL,'keep-vendor')`); err != nil {
+		t.Fatal(err)
+	}
+	outside := "8000000001 keep-line,vendor_phone keep-vendor,echopbx_t002_2001 -,echopbx_t002_2001_sip none"
 	hold := w.addCollection(w.alice, w.a, "Hold")
 	w.addTrack(w.alice, w.a, hold.ID, "Song")
 	jazz := w.addCollection(w.alice, w.a, "Jazz")
@@ -38,6 +44,9 @@ func TestHoldMusicIsPublishedToEveryPhoneOfTheTenant(t *testing.T) {
 	if got := w.phoneClasses(append(endpoints, "echopbx_t002_2001", "echopbx_t002_2001_sip")...); got != "echopbx_2001 "+hold.Class+",echopbx_2001_sip "+hold.Class+",echopbx_t002_2001 -,echopbx_t002_2001_sip none" {
 		t.Errorf("phones: %s", got)
 	}
+	if got := w.phoneClasses("8000000001", "vendor_phone", "echopbx_t002_2001", "echopbx_t002_2001_sip"); got != outside {
+		t.Errorf("outside endpoints changed on choice: %s", got)
+	}
 	if got := w.want(409, w.alice, "DELETE", "/v1/music/"+hold.ID, w.a, ""); !strings.Contains(got, "phone hold music") {
 		t.Errorf("deleting the hold music: %s", got)
 	}
@@ -52,9 +61,15 @@ func TestHoldMusicIsPublishedToEveryPhoneOfTheTenant(t *testing.T) {
 	if got := w.phoneClasses("echopbx_2001", "echopbx_2001_sip", "echopbx_2002"); got != "echopbx_2001 "+jazz.Class+",echopbx_2001_sip "+jazz.Class+",echopbx_2002 "+jazz.Class {
 		t.Errorf("changed: %s", got)
 	}
+	if got := w.phoneClasses("8000000001", "vendor_phone", "echopbx_t002_2001", "echopbx_t002_2001_sip"); got != outside {
+		t.Errorf("outside endpoints changed on change: %s", got)
+	}
 	w.want(204, w.alice, "PUT", "/v1/music/hold", w.a, `{"collectionId":""}`)
 	if got := w.phoneClasses("echopbx_2001", "echopbx_2001_sip"); got != "echopbx_2001 -,echopbx_2001_sip -" {
 		t.Errorf("cleared: %s", got)
+	}
+	if got := w.phoneClasses("8000000001", "vendor_phone", "echopbx_t002_2001", "echopbx_t002_2001_sip"); got != outside {
+		t.Errorf("outside endpoints changed on clear: %s", got)
 	}
 	if got := w.want(200, w.alice, "GET", "/v1/music", w.a, ""); !strings.Contains(got, `"holdMusic":""`) {
 		t.Errorf("cleared list: %s", got)

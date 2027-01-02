@@ -587,10 +587,13 @@ func TestProvisionEndpointWritesTheHoldMusicClass(t *testing.T) {
 	if !strings.Contains(endpointQuery, "moh_suggest") || !strings.Contains(endpointQuery, "NULLIF($5,'')") {
 		t.Fatalf("endpoint insert does not write moh_suggest: %q", endpointQuery)
 	}
+	if endpointQuery == "" {
+		t.Fatal("no INSERT INTO ps_endpoints was executed")
+	}
 	found := false
 	for _, args := range state.args {
 		if len(args) == 5 && args[0].Value == "echopbx_1001" && args[1].Value == "transport-wss" {
-			found = args[4].Value == "echopbx-t001-m3"
+			found = found || args[4].Value == "echopbx-t001-m3"
 		}
 	}
 	if !found {
@@ -609,10 +612,17 @@ func TestProvisionEndpointUpdatesTheHoldMusicOfAManagedEndpoint(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	inserts := 0
 	for _, query := range state.queries {
-		if strings.Contains(query, "INSERT INTO ps_endpoints") && !strings.Contains(query, "moh_suggest=EXCLUDED.moh_suggest") {
-			t.Fatalf("an existing endpoint is not updated with its hold music: %q", query)
+		if strings.Contains(query, "INSERT INTO ps_endpoints") {
+			inserts++
+			if !strings.Contains(query, "moh_suggest=EXCLUDED.moh_suggest") {
+				t.Fatalf("an existing endpoint is not updated with its hold music: %q", query)
+			}
 		}
+	}
+	if inserts != 1 {
+		t.Fatalf("%d endpoint inserts executed; want 1", inserts)
 	}
 }
 
