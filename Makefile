@@ -53,6 +53,15 @@ release: deps
 	  chmod +x $$OUT; \
 	done
 
+# ===== Sound sync (runs on the Asterisk machine) =====
+AGENT_ARCH      ?= amd64
+
+.PHONY: sounds-agent
+sounds-agent:
+	@mkdir -p $(BIN_DIR)
+	CGO_ENABLED=0 GOOS=linux GOARCH=$(AGENT_ARCH) go build -trimpath -ldflags "-s -w" -o $(BIN_DIR)/echopbx-sounds ./cmd/echopbx-sounds
+	@echo "OK -> $(BIN_DIR)/echopbx-sounds (linux/$(AGENT_ARCH))"
+
 # ===== Test/Lint =====
 .PHONY: test
 test:
