@@ -42,7 +42,7 @@ var (
 // systemRoles are created in every new tenant. They match what migrations
 // 006-010 gave tenant 1, without the platform-only system.state.view.
 var systemRoles = func() []Role {
-	administration := []string{"calls.register_extension", "calls.make_call", "calls.history.view", "users.manage", "extensions.manage", "dialplans.manage", "trunks.manage", "system.roles.manage", "queues.manage"}
+	administration := []string{"calls.register_extension", "calls.make_call", "calls.history.view", "users.manage", "extensions.manage", "dialplans.manage", "trunks.manage", "system.roles.manage", "queues.manage", "sounds.manage"}
 	phone := []string{"calls.register_extension", "calls.make_call", "calls.history.view"}
 	return []Role{
 		{Name: "owner", Description: "Full system access", Permissions: administration},

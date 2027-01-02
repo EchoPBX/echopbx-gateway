@@ -1,0 +1,203 @@
+package extensions
+
+import (
+	"context"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/hex"
+	"errors"
+
+	"github.com/EchoPBX/echopbx-gateway/internal/sounds"
+)
+
+// Sound is a stored prompt or music track, without its audio.
+type Sound struct {
+	ID, Name, Kind, CollectionID, SHA256 string
+	Bytes, Millis, TenantNumber          int
+}
+
+// Collection is a music-on-hold collection and how many tracks it has.
+type Collection struct {
+	ID, Name                  string
+	Key, Tracks, TenantNumber int
+}
+
+var ErrSoundQuota = errors.New("sound quota exceeded")
+
+// soundColumns is for queries that alias sounds as s and tenants as t.
+const soundColumns = `s.id::text,s.name,s.kind,COALESCE(s.collection_id::text,''),s.sha256,s.bytes,s.millis,t.number`
+
+// collectionColumns is for queries that alias music_collections as c and tenants
+// as t.
+const collectionColumns = `c.id::text,c.name,c.key,(SELECT count(*) FROM sounds s WHERE s.collection_id=c.id),t.number`
+
+func scanSound(row interface{ Scan(...any) error }) (Sound, error) {
+	var s Sound
+	err := row.Scan(&s.ID, &s.Name, &s.Kind, &s.CollectionID, &s.SHA256, &s.Bytes, &s.Millis, &s.TenantNumber)
+	return s, err
+}
+
+func scanCollection(row interface{ Scan(...any) error }) (Collection, error) {
+	var c Collection
+	err := row.Scan(&c.ID, &c.Name, &c.Key, &c.Tracks, &c.TenantNumber)
+	return c, err
+}
+
+// ListSounds lists the tenant's prompts and tracks by name.
+func (r *Repository) ListSounds(ctx context.Context, tenantID string) ([]Sound, error) {
+	rows, err := r.db.QueryContext(ctx, `SELECT `+soundColumns+` FROM sounds s JOIN tenants t ON t.id=s.tenant_id WHERE s.tenant_id=$1::uuid ORDER BY s.name,s.id`, tenantID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]Sound, 0)
+	for rows.Next() {
+		s, err := scanSound(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, s)
+	}
+	return out, rows.Err()
+}
+
+// soundTx locks the tenant, so that two uploads cannot both fit in what is left
+// of the quota, and refuses size bytes that would not. The sound replaced, if
+// any, does not count.
+func (r *Repository) soundTx(ctx context.Context, tenantID, replaced string, size int) (*sql.Tx, error) {
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	var id string
+	var used int64
+	err = tx.QueryRowContext(ctx, `SELECT id::text FROM tenants WHERE id=$1::uuid FOR UPDATE`, tenantID).Scan(&id)
+	if err == nil && replaced != "" {
+		// A missing sound is reported as such, not as over quota.
+		err = tx.QueryRowContext(ctx, `SELECT id::text FROM sounds WHERE tenant_id=$1::uuid AND id=$2::uuid`, tenantID, replaced).Scan(&replaced)
+	}
+	if err == nil {
+		err = tx.QueryRowContext(ctx, `SELECT COALESCE(sum(bytes),0) FROM sounds WHERE tenant_id=$1::uuid AND id::text<>$2`, tenantID, replaced).Scan(&used)
+	}
+	if err == nil && used+int64(size) > sounds.TenantQuota {
+		err = ErrSoundQuota
+	}
+	if err != nil {
+		tx.Rollback()
+		return nil, noRowsForBadID(err)
+	}
+	return tx, nil
+}
+
+// commitSound commits the change that row returns.
+func commitSound(tx *sql.Tx, row *sql.Row) (Sound, error) {
+	s, err := scanSound(row)
+	if err == nil {
+		err = tx.Commit()
+	}
+	if err != nil {
+		return Sound{}, noRowsForBadID(err)
+	}
+	return s, nil
+}
+
+func audioHash(data []byte) string {
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:])
+}
+
+// AddSound stores a new sound from its name, kind, collection and length. It
+// returns sql.ErrNoRows for a collection that is not the tenant's.
+func (r *Repository) AddSound(ctx context.Context, tenantID string, s Sound, data []byte) (Sound, error) {
+	tx, err := r.soundTx(ctx, tenantID, "", len(data))
+	if err != nil {
+		return Sound{}, err
+	}
+	defer tx.Rollback()
+	// Checked before inserting: a taken track name would be reported ahead of the
+	// foreign key, telling of another tenant's collection.
+	if s.CollectionID != "" {
+		var id string
+		if err := tx.QueryRowContext(ctx, `SELECT id::text FROM music_collections WHERE tenant_id=$1::uuid AND id=$2::uuid FOR SHARE`, tenantID, s.CollectionID).Scan(&id); err != nil {
+			return Sound{}, noRowsForBadID(err)
+		}
+	}
+	return commitSound(tx, tx.QueryRowContext(ctx,
+		`WITH s AS (INSERT INTO sounds(tenant_id,name,kind,collection_id,data,sha256,bytes,millis)
+		             VALUES($1::uuid,$2,$3,NULLIF($4,'')::uuid,$5,$6,$7,$8) RETURNING *)
+		 SELECT `+soundColumns+` FROM s JOIN tenants t ON t.id=s.tenant_id`,
+		tenantID, s.Name, s.Kind, s.CollectionID, data, audioHash(data), len(data), s.Millis))
+}
+
+// ReplaceSound puts new audio behind a sound, which keeps its ID and name.
+func (r *Repository) ReplaceSound(ctx context.Context, tenantID, id string, data []byte, millis int) (Sound, error) {
+	tx, err := r.soundTx(ctx, tenantID, id, len(data))
+	if err != nil {
+		return Sound{}, err
+	}
+	defer tx.Rollback()
+	return commitSound(tx, tx.QueryRowContext(ctx,
+		`WITH s AS (UPDATE sounds SET data=$3,sha256=$4,bytes=$5,millis=$6,updated_at=now() WHERE tenant_id=$1::uuid AND id=$2::uuid RETURNING *)
+		 SELECT `+soundColumns+` FROM s JOIN tenants t ON t.id=s.tenant_id`,
+		tenantID, id, data, audioHash(data), len(data), millis))
+}
+
+func (r *Repository) RenameSound(ctx context.Context, tenantID, id, name string) (Sound, error) {
+	s, err := scanSound(r.db.QueryRowContext(ctx,
+		`WITH s AS (UPDATE sounds SET name=$3,updated_at=now() WHERE tenant_id=$1::uuid AND id=$2::uuid RETURNING *)
+		 SELECT `+soundColumns+` FROM s JOIN tenants t ON t.id=s.tenant_id`,
+		tenantID, id, name))
+	return s, noRowsForBadID(err)
+}
+
+func (r *Repository) DeleteSound(ctx context.Context, tenantID, id string) error {
+	result, err := r.db.ExecContext(ctx, `DELETE FROM sounds WHERE tenant_id=$1::uuid AND id=$2::uuid`, tenantID, id)
+	if err != nil {
+		return noRowsForBadID(err)
+	}
+	return requireRow(result)
+}
+
+// SoundData returns the stored WAV of a sound.
+func (r *Repository) SoundData(ctx context.Context, tenantID, id string) ([]byte, error) {
+	var data []byte
+	err := r.db.QueryRowContext(ctx, `SELECT data FROM sounds WHERE tenant_id=$1::uuid AND id=$2::uuid`, tenantID, id).Scan(&data)
+	return data, noRowsForBadID(err)
+}
+
+func (r *Repository) ListCollections(ctx context.Context, tenantID string) ([]Collection, error) {
+	rows, err := r.db.QueryContext(ctx, `SELECT `+collectionColumns+` FROM music_collections c JOIN tenants t ON t.id=c.tenant_id WHERE c.tenant_id=$1::uuid ORDER BY c.name,c.id`, tenantID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]Collection, 0)
+	for rows.Next() {
+		c, err := scanCollection(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, c)
+	}
+	return out, rows.Err()
+}
+
+// SaveCollection creates the collection when it has no ID and renames it
+// otherwise.
+func (r *Repository) SaveCollection(ctx context.Context, tenantID string, c Collection) (Collection, error) {
+	write, args := `INSERT INTO music_collections(tenant_id,name) VALUES($1::uuid,$2) RETURNING *`, []any{tenantID, c.Name}
+	if c.ID != "" {
+		write, args = `UPDATE music_collections SET name=$2 WHERE tenant_id=$1::uuid AND id=$3::uuid RETURNING *`, append(args, c.ID)
+	}
+	saved, err := scanCollection(r.db.QueryRowContext(ctx, `WITH c AS (`+write+`) SELECT `+collectionColumns+` FROM c JOIN tenants t ON t.id=c.tenant_id`, args...))
+	return saved, noRowsForBadID(err)
+}
+
+// DeleteCollection removes a collection with its tracks.
+func (r *Repository) DeleteCollection(ctx context.Context, tenantID, id string) error {
+	result, err := r.db.ExecContext(ctx, `DELETE FROM music_collections WHERE tenant_id=$1::uuid AND id=$2::uuid`, tenantID, id)
+	if err != nil {
+		return noRowsForBadID(err)
+	}
+	return requireRow(result)
+}
