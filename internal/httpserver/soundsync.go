@@ -26,8 +26,9 @@ import (
 const (
 	// syncSilence is how long after its last report the program counts as
 	// connected.
-	syncSilence   = time.Minute
-	maxSyncReport = 1 << 20
+	syncSilence = time.Minute
+	// A report lists every tenant's files, about 115 bytes each.
+	maxSyncReport = 16 << 20
 )
 
 // SetMusicReloader sets what makes Asterisk re-read its music-on-hold classes.
@@ -123,7 +124,7 @@ func (s *Server) syncSounds(w http.ResponseWriter, r *http.Request) {
 	err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxSyncReport)).Decode(&report)
 	var tooLarge *http.MaxBytesError
 	if errors.As(err, &tooLarge) {
-		http.Error(w, "the report is over 1 MB", http.StatusRequestEntityTooLarge)
+		http.Error(w, "the report is over 16 MB", http.StatusRequestEntityTooLarge)
 		return
 	}
 	if err != nil {
@@ -154,9 +155,12 @@ func (s *Server) reloadMusic(ctx context.Context, revision string) {
 	if s.reloadedRevision() == revision {
 		return
 	}
-	if err := s.musicReloader.ReloadMusic(ctx); err != nil {
+	err := s.musicReloader.ReloadMusic(ctx)
+	if err != nil {
+		// What Asterisk holds now is not known, so even the revision it had
+		// before is reloaded again.
 		s.log.Warn("reload music on hold failed", zap.Error(err))
-		return
+		revision = ""
 	}
 	s.syncMu.Lock()
 	s.reloadedMusic = revision

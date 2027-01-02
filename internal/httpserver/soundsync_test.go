@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -190,11 +191,48 @@ func TestSyncReportRefusals(t *testing.T) {
 	if got := w.syncDo("POST", "/v1/sync/sounds/report", "nope"); got.Code != 400 {
 		t.Errorf("bad body: %d", got.Code)
 	}
-	if got := w.syncDo("POST", "/v1/sync/sounds/report", `{"musicRevision":"`+strings.Repeat("a", 1<<20)+`"}`); got.Code != 413 {
+	if got := w.syncDo("POST", "/v1/sync/sounds/report", `{"musicRevision":"`+strings.Repeat("a", 16<<20)+`"}`); got.Code != 413 {
 		t.Errorf("big body: %d", got.Code)
 	}
 	if _, _, connected := w.readiness(); connected || music.calls != 0 {
 		t.Errorf("a refused report counts: %v %d", connected, music.calls)
+	}
+}
+
+// A report lists every tenant's files, so it grows well past a megabyte.
+func TestLargeSyncReportIsAccepted(t *testing.T) {
+	w, _ := syncWorld(t)
+	held := map[string]string{}
+	for i := range 20000 {
+		held[fmt.Sprintf("t001/%032x.wav16", i)] = strings.Repeat("a", 64)
+	}
+	body, err := json.Marshal(sounds.Report{Held: held})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := w.syncDo("POST", "/v1/sync/sounds/report", string(body)); len(body) < 2<<20 || got.Code != 204 {
+		t.Errorf("%d bytes: %d %s", len(body), got.Code, got.Body.String())
+	}
+}
+
+func TestFailedReloadForgetsTheReloadedMusic(t *testing.T) {
+	w, music := syncWorld(t)
+	hold := w.addCollection(w.alice, w.a, "Hold")
+	w.addTrack(w.alice, w.a, hold.ID, "Song")
+	w.report(w.manifest())
+
+	second := w.addTrack(w.alice, w.a, hold.ID, "Second")
+	music.err = errors.New("asterisk is down")
+	w.report(w.manifest())
+	// Back to the revision that did reload: what Asterisk holds is not known.
+	w.want(204, w.alice, "DELETE", "/v1/sounds/"+second.ID, w.a, "")
+	if _, ready, _ := w.readiness(); ready {
+		t.Error("ready after a failed reload")
+	}
+	music.err = nil
+	w.report(w.manifest())
+	if _, ready, _ := w.readiness(); !ready || music.calls != 3 {
+		t.Errorf("ready=%v reloads=%d", ready, music.calls)
 	}
 }
 
