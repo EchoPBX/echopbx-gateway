@@ -29,3 +29,15 @@ func TestReserved(t *testing.T) {
 		}
 	}
 }
+
+func TestPromptIDIsSanitised(t *testing.T) {
+	if got, want := PromptFile(1, "../../a.b"), "t001/ab.wav16"; got != want {
+		t.Errorf("PromptFile traversal = %q, want %q", got, want)
+	}
+	if got, want := PromptName(1, "../"), "echopbx/t001/"; got != want {
+		t.Errorf("PromptName traversal = %q, want %q", got, want)
+	}
+	if got, want := PromptName(1, "0A1B2C3D-000040008000000000000001"), "echopbx/t001/0a1b2c3d000040008000000000000001"; got != want {
+		t.Errorf("PromptName uppercase = %q, want %q", got, want)
+	}
+}

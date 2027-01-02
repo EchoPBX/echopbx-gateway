@@ -40,6 +40,14 @@ func tenantDir(tenant int) string {
 	return fmt.Sprintf("t%03d", tenant)
 }
 
+// hexID keeps only the lower-case hex digits of id, so the result can never
+// contain a path separator or a dot.
 func hexID(id string) string {
-	return strings.ReplaceAll(id, "-", "")
+	var b strings.Builder
+	for _, r := range strings.ToLower(id) {
+		if (r >= '0' && r <= '9') || (r >= 'a' && r <= 'f') {
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
 }

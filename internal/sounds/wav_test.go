@@ -125,3 +125,28 @@ func TestNormalizeAcceptsLimit(t *testing.T) {
 		t.Errorf("length = %v, want 600s", length)
 	}
 }
+
+func TestNormalizeRefusesHostileSizes(t *testing.T) {
+	cases := map[string]func(raw []byte){
+		"chunk size 0xFFFFFFFF": func(raw []byte) { binary.LittleEndian.PutUint32(raw[40:44], 0xFFFFFFFF) },
+		"fmt size 0xFFFFFFFF":   func(raw []byte) { binary.LittleEndian.PutUint32(raw[16:20], 0xFFFFFFFF) },
+		"RIFF size 0xFFFFFFFF":  func(raw []byte) { binary.LittleEndian.PutUint32(raw[4:8], 0xFFFFFFFF) },
+	}
+	for name, patch := range cases {
+		t.Run(name, func(t *testing.T) {
+			raw := buildWAV(validOpts(100))
+			patch(raw)
+			_, _, err := Normalize(raw)
+			if !errors.Is(err, ErrAudio) {
+				t.Fatalf("Normalize err = %v, want ErrAudio", err)
+			}
+		})
+	}
+}
+
+func TestNormalizeRefusesOversizedInput(t *testing.T) {
+	raw := append(buildWAV(validOpts(100)), make([]byte, MaxUpload)...) // valid audio plus trailing bytes over the cap
+	if _, _, err := Normalize(raw); !errors.Is(err, ErrAudio) {
+		t.Fatalf("Normalize err = %v, want ErrAudio", err)
+	}
+}

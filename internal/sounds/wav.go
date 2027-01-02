@@ -28,11 +28,17 @@ func audioErr(format string, args ...any) error {
 // Only WAV, PCM, mono, 16-bit, 16000 Hz, 1..600 s is accepted. Extra chunks
 // (LIST etc.) are dropped.
 func Normalize(raw []byte) (wav []byte, length time.Duration, err error) {
+	if len(raw) > MaxUpload {
+		return nil, 0, audioErr("larger than %d bytes", MaxUpload)
+	}
 	if len(raw) < 12 || string(raw[0:4]) != "RIFF" || string(raw[8:12]) != "WAVE" {
 		return nil, 0, audioErr("not a RIFF/WAVE file")
 	}
-	riffSize := int(binary.LittleEndian.Uint32(raw[4:8]))
-	if riffSize+8 > len(raw) {
+	// All size arithmetic is done in uint64 so a 0xFFFFFFFF field cannot
+	// wrap or go negative on 32-bit platforms.
+	total := uint64(len(raw))
+	end := uint64(binary.LittleEndian.Uint32(raw[4:8])) + 8
+	if end > total {
 		return nil, 0, audioErr("RIFF size exceeds file")
 	}
 
@@ -41,11 +47,10 @@ func Normalize(raw []byte) (wav []byte, length time.Duration, err error) {
 		data    []byte
 		haveDat bool
 	)
-	pos := 12
-	end := riffSize + 8
+	pos := uint64(12)
 	for pos+8 <= end {
 		id := string(raw[pos : pos+4])
-		size := int(binary.LittleEndian.Uint32(raw[pos+4 : pos+8]))
+		size := uint64(binary.LittleEndian.Uint32(raw[pos+4 : pos+8]))
 		body := pos + 8
 		if size > end-body {
 			return nil, 0, audioErr("chunk %q larger than file", id)
