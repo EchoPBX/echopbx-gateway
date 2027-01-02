@@ -177,6 +177,11 @@ func ValidateFlow(graph FlowGraph) error {
 			return invalid("unknown block " + strconv.Quote(node.Type))
 		}
 		nodes[node.ID] = node
+		// ".." would reach out of the tenant's own sound folder. Every block is
+		// checked, whether or not it plays anything.
+		if strings.Contains(node.Sound, "..") || strings.Contains(node.InvalidSound, "..") {
+			return invalid(`a sound name cannot contain ".."`)
+		}
 		switch node.Type {
 		case "start":
 			starts++
@@ -542,7 +547,8 @@ func VerifyFlowRows(contextName string, rows map[string][]Application) error {
 		}
 		for i, app := range apps {
 			pattern := flowRows[app.App]
-			if app.Priority != i+1 || pattern == nil || !pattern.MatchString(app.AppData) {
+			plays := app.App == "Playback" || app.App == "Read"
+			if app.Priority != i+1 || pattern == nil || !pattern.MatchString(app.AppData) || plays && strings.Contains(app.AppData, "..") {
 				return invalid("a flow cannot run " + app.App)
 			}
 		}

@@ -35,3 +35,12 @@ go.work.sum
 
 # macOS
 .DS_Store
+
+# Built binaries (make sounds-agent)
+build/
+
+# What the Asterisk tests sync into the test PBX
+test/asterisk/synced/sounds/*
+!test/asterisk/synced/sounds/.gitkeep
+test/asterisk/synced/state/*
+!test/asterisk/synced/state/musiconhold.conf

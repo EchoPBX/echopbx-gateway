@@ -79,6 +79,7 @@ Config:  ` + cfgPath + `
 		logger.Fatal("ari client", zap.Error(err))
 	}
 	srv.SetDialplanReloader(ariClient)
+	srv.SetMusicReloader(ariClient)
 	// One AMI client for the process, shared by the queues and one monitor,
 	// which holds the refused attempts. Without AMI settings it does nothing and
 	// every line is "unknown"; SIGHUP may give it some.

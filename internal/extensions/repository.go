@@ -87,7 +87,7 @@ type Role struct {
 
 // AvailablePermissions are the permissions a tenant role can grant. Platform
 // rights such as system.state.view are not among them.
-var AvailablePermissions = []string{"calls.register_extension", "calls.make_call", "calls.history.view", "users.manage", "extensions.manage", "dialplans.manage", "trunks.manage", "system.roles.manage", "queues.manage"}
+var AvailablePermissions = []string{"calls.register_extension", "calls.make_call", "calls.history.view", "users.manage", "extensions.manage", "dialplans.manage", "trunks.manage", "system.roles.manage", "queues.manage", "sounds.manage"}
 var ErrRoleExists = errors.New("role already exists")
 var ErrSystemRole = errors.New("system roles cannot be changed")
 var ErrRoleInUse = errors.New("role is assigned to a user")

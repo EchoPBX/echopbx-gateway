@@ -318,6 +318,10 @@ func (s *Server) projectExtension(ctx context.Context, tenant extensions.Tenant,
 		return err
 	}
 	phoneContext := s.phoneContext(tenant)
+	holdClass, err := s.extensions.HoldClass(ctx, tenant.ID)
+	if err != nil {
+		return err
+	}
 	existing, err := s.extensions.GetDialplanRoute(ctx, tenant.ID, phoneContext, data.Extension)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) && !missingDialplanTable(err) {
 		return err
@@ -343,6 +347,7 @@ func (s *Server) projectExtension(ctx context.Context, tenant extensions.Tenant,
 		}
 		endpoint := device.endpoint
 		endpoint.Extension, endpoint.Context, endpoint.Password = data.Extension, phoneContext, string(password)
+		endpoint.MohSuggest = holdClass
 		endpoint.SkipDialplan, endpoint.RouteTarget = !claim, data.EndpointID
 		clear(password)
 		if err := s.realtimeProjector.ProvisionEndpoint(ctx, endpoint); err != nil {

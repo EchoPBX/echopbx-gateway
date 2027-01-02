@@ -56,6 +56,11 @@ func (f *fakeProjector) DeleteDialplan(_ context.Context, c, e string) error {
 	return nil
 }
 
+func (f *fakeProjector) SetMohSuggest(_ context.Context, ids []string, class string) error {
+	f.writes = append(f.writes, "moh "+class+" "+strings.Join(ids, ","))
+	return nil
+}
+
 func (f *fakeProjector) ReplaceFlows(context.Context, string, map[string][]dialplan.Application) error {
 	return nil
 }
@@ -231,9 +236,10 @@ func (w *tenantWorld) snapshot() string {
 		(SELECT string_agg(t::text,',' ORDER BY t.id) FROM dialplan_routes t JOIN dialplan_contexts d ON d.name=t.context WHERE d.tenant_id=$1))`, w.b)
 }
 
-// sessionRoutes need no tenant. Every other /v1 route must refuse a tenant the
-// caller does not belong to.
-var sessionRoutes = []string{"/v1/status", "/v1/system/state", "/v1/dev/status", "/v1/info", "/v1/auth/", "/v1/events", "/v1/platform/", "/v1/invite/"}
+// sessionRoutes need no tenant, and /v1/sync/ takes a token instead of a
+// session. Every other /v1 route must refuse a tenant the caller does not belong
+// to.
+var sessionRoutes = []string{"/v1/status", "/v1/system/state", "/v1/dev/status", "/v1/info", "/v1/auth/", "/v1/events", "/v1/platform/", "/v1/invite/", "/v1/sync/"}
 
 func TestEveryTenantRouteRefusesAnotherTenant(t *testing.T) {
 	w := newTenantWorld(t)
@@ -477,7 +483,7 @@ func (w *tenantWorld) me(who person, tenantID string) meResponse {
 
 func TestSessionDescribesTheTenant(t *testing.T) {
 	w := newTenantWorld(t)
-	tenantPermissions := []string{"calls.register_extension", "calls.make_call", "calls.history.view", "users.manage", "extensions.manage", "dialplans.manage", "trunks.manage", "system.roles.manage", "queues.manage"}
+	tenantPermissions := []string{"calls.register_extension", "calls.make_call", "calls.history.view", "users.manage", "extensions.manage", "dialplans.manage", "trunks.manage", "system.roles.manage", "queues.manage", "sounds.manage"}
 
 	one := w.me(w.alice, "")
 	if one.Sub != w.alice.id || one.Email != w.alice.email || one.PlatformAdmin || one.Tenant == nil || one.Tenant.ID != w.a || one.Tenant.Number != 1 || one.Role != "owner" || !slices.Equal(one.Permissions, tenantPermissions) {

@@ -387,3 +387,16 @@ func TestAMIIsAllOrNothing(t *testing.T) {
 		t.Fatal("an address without a port was accepted")
 	}
 }
+
+func TestSyncTokenMustBeAtLeast32Bytes(t *testing.T) {
+	t.Setenv("ECHOPBX_ENV_FILE", "")
+	t.Setenv("ECHOPBX_SYNC_TOKEN", strings.Repeat("a", 32))
+	cfg, err := Load("")
+	if err != nil || cfg.Sync.Token != strings.Repeat("a", 32) {
+		t.Fatalf("32 bytes: %v", err)
+	}
+	t.Setenv("ECHOPBX_SYNC_TOKEN", strings.Repeat("s", 31))
+	if _, err := Load(""); err == nil || strings.Contains(err.Error(), "sss") {
+		t.Fatalf("31 bytes: %v", err)
+	}
+}

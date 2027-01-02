@@ -113,8 +113,8 @@ Routes name the extension and ring every device that is switched on.
   `transport-udp`): the PJSIP transport of external accounts. It must exist in
   `pjsip.conf`.
 
-The Realtime `ps_endpoints` table needs `rtp_symmetric`, `force_rport` and
-`rewrite_contact`, which Asterisk's own schema has.
+The Realtime `ps_endpoints` table needs `rtp_symmetric`, `force_rport`,
+`rewrite_contact` and `moh_suggest`, which Asterisk's own schema has.
 
 A SIP password is given to administrators, and to assigned users who have both
 `calls.register_extension` and `calls.make_call`.
@@ -226,6 +226,20 @@ The development Keycloak client allows the local callback URLs and local
 post-logout URLs. Add `https://echopbx.mariopdev.com/v1/auth/callback` and the
 matching production post-logout URL to the client once that deployment route is
 active; do not broaden redirects to wildcards.
+
+## Sound library
+
+Apply `db/migrations/020_sounds.sql`. Uploaded prompts and hold music are
+stored in the application database; the `echopbx-sounds` program on the
+Asterisk machine fetches them from `/v1/sync/` (`make sounds-agent`,
+`packaging/sounds/install.sh`). Installing it is described in
+[packaging/sounds/README.md](packaging/sounds/README.md).
+
+- `ECHOPBX_SYNC_TOKEN` (YAML `sync.token`): the secret that program signs in
+  with, at least 32 bytes (`openssl rand -hex 32`). The gateway refuses to start
+  with a shorter one, and serves `/v1/sync/` only when it is set. It covers every
+  tenant's sounds: set the same value in `/etc/echopbx/sounds.env` on the
+  Asterisk machine and keep it out of Git and chat.
 
 ## Validate
 

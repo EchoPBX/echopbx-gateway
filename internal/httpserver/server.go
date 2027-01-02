@@ -24,6 +24,7 @@ import (
 	"github.com/EchoPBX/echopbx-gateway/internal/linestatus"
 	"github.com/EchoPBX/echopbx-gateway/internal/oidc"
 	"github.com/EchoPBX/echopbx-gateway/internal/secrets"
+	"github.com/EchoPBX/echopbx-gateway/internal/sounds"
 	"github.com/EchoPBX/echopbx-sdk"
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/cors"
@@ -65,6 +66,7 @@ type Server struct {
 		SyncContexts(context.Context, []string) error
 		DeleteTenantDialplan(context.Context, int) error
 		HasLineAccount(context.Context, string, string, string) (bool, error)
+		SetMohSuggest(context.Context, []string, string) error
 	}
 	dialplanReloader interface{ ReloadDialplan(context.Context) error }
 	// queueEngine is nil until the queues run.
@@ -79,6 +81,15 @@ type Server struct {
 	loginAttempts    map[string][]time.Time
 	oidcMu           sync.Mutex
 	oidcStates       map[string]oidcAuthState
+	musicReloader    interface{ ReloadMusic(context.Context) error }
+	// syncMu guards what the sound sync program last reported and what Asterisk
+	// has reloaded since the gateway started. musicReloadMu keeps two reports
+	// from reloading at once.
+	syncMu        sync.Mutex
+	syncReport    sounds.Report
+	syncReportAt  time.Time
+	reloadedMusic string
+	musicReloadMu sync.Mutex
 }
 
 type oidcAuthState struct {
@@ -134,6 +145,7 @@ func (s *Server) SetRealtimeProjector(projector interface {
 	SyncContexts(context.Context, []string) error
 	DeleteTenantDialplan(context.Context, int) error
 	HasLineAccount(context.Context, string, string, string) (bool, error)
+	SetMohSuggest(context.Context, []string, string) error
 }) {
 	s.realtimeProjector = projector
 }
@@ -227,6 +239,18 @@ func (s *Server) routes() {
 	s.r.Put("/v1/queues/{queueID}/members/{extensionID}", s.tenantRoute(s.setQueueMember))
 	s.r.Get("/v1/me/queues", s.tenantRoute(s.listMyQueues))
 	s.r.Put("/v1/me/queues/{queueID}/extensions/{extensionID}", s.tenantRoute(s.setMyQueue))
+	s.soundSyncRoutes()
+	s.r.Get("/v1/sounds", s.tenantRoute(s.listSounds))
+	s.r.Post("/v1/sounds", s.tenantRoute(s.addSound))
+	s.r.Put("/v1/sounds/{soundID}/audio", s.tenantRoute(s.replaceSound))
+	s.r.Get("/v1/sounds/{soundID}/audio", s.tenantRoute(s.soundAudio))
+	s.r.Patch("/v1/sounds/{soundID}", s.tenantRoute(s.renameSound))
+	s.r.Delete("/v1/sounds/{soundID}", s.tenantRoute(s.deleteSound))
+	s.r.Get("/v1/music", s.tenantRoute(s.listMusic))
+	s.r.Put("/v1/music/hold", s.tenantRoute(s.chooseHoldMusic))
+	s.r.Post("/v1/music", s.tenantRoute(s.saveCollection))
+	s.r.Put("/v1/music/{collectionID}", s.tenantRoute(s.saveCollection))
+	s.r.Delete("/v1/music/{collectionID}", s.tenantRoute(s.deleteCollection))
 	s.r.Get("/v1/gateways", s.tenantRoute(s.listGateways))
 	s.r.Post("/v1/gateways", s.tenantRoute(s.createGateway))
 	s.r.Put("/v1/gateways/{gatewayID}", s.tenantRoute(s.updateGateway))
