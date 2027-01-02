@@ -15,6 +15,9 @@ services:
       - "127.0.0.1:55038:5038" # AMI
     volumes:
       - ./pbx:/etc/asterisk:ro
+      # What the sound sync program writes; sounds_test.go runs it on the host.
+      - ./synced/sounds:/var/lib/asterisk/sounds/echopbx:ro
+      - ./synced/state:/var/lib/asterisk/echopbx:ro
     healthcheck:
       test: ["CMD-SHELL", "asterisk -rx 'core waitfullybooted' | grep -q 'fully booted'"]
       interval: 2s
