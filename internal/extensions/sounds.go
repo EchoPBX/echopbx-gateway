@@ -72,7 +72,7 @@ func (r *Repository) soundTx(ctx context.Context, tenantID, replaced string, siz
 	}
 	var id string
 	var used int64
-	err = tx.QueryRowContext(ctx, `SELECT id::text FROM tenants WHERE id=$1::uuid FOR UPDATE`, tenantID).Scan(&id)
+	err = tx.QueryRowContext(ctx, `SELECT id::text FROM tenants WHERE id=$1::uuid FOR NO KEY UPDATE`, tenantID).Scan(&id)
 	if err == nil && replaced != "" {
 		// A missing sound is reported as such, not as over quota.
 		err = tx.QueryRowContext(ctx, `SELECT id::text FROM sounds WHERE tenant_id=$1::uuid AND id=$2::uuid`, tenantID, replaced).Scan(&replaced)
@@ -312,13 +312,14 @@ func (r *Repository) PhoneEndpoints(ctx context.Context, tenantID string) ([]str
 	return out, rows.Err()
 }
 
-// SoundUsers names the flows and Advanced dialplan routes that play a prompt,
-// e.g. "flow Sales" and "route 200". A prompt's name is unique, so finding it in
+// SoundUsers names the tenant's flows and Advanced dialplan routes that play a
+// prompt, e.g. "flow Sales" and "route 200". A prompt's name is unique, so finding it in
 // a flow's graph is exact.
-func (r *Repository) SoundUsers(ctx context.Context, ref string) ([]string, error) {
-	return r.labels(ctx, `SELECT 'flow '||name AS label FROM call_flows WHERE strpos(graph::text,$1)>0
-		UNION SELECT 'route '||r.extension FROM dialplan_routes r JOIN dialplan_steps s ON s.route_id=r.id WHERE s.config->>'media'=$1
-		ORDER BY label`, ref)
+func (r *Repository) SoundUsers(ctx context.Context, tenantID, ref string) ([]string, error) {
+	return r.labels(ctx, `SELECT 'flow '||name AS label FROM call_flows WHERE tenant_id=$1::uuid AND strpos(graph::text,$2)>0
+		UNION SELECT 'route '||r.extension FROM dialplan_routes r JOIN dialplan_contexts c ON c.name=r.context
+			JOIN dialplan_steps s ON s.route_id=r.id WHERE c.tenant_id=$1::uuid AND s.config->>'media'=$2
+		ORDER BY label`, tenantID, ref)
 }
 
 // MusicUsers names the queues and the phone setting that use a tenant's

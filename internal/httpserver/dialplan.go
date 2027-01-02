@@ -543,6 +543,9 @@ func (s *Server) adoptAsteriskGroup(ctx context.Context, tenant extensions.Tenan
 			continue
 		}
 		exists, err := s.extensions.DialplanEndpointExists(ctx, tenant.ID, step.EndpointID)
+		if err != nil {
+			s.log.Warn("check the extension of an Asterisk route failed", zap.String("context", group.context), zap.String("extension", group.extension), zap.Error(err))
+		}
 		if err != nil || !exists {
 			return dialplan.Route{}, false, "this route rings an extension EchoPBX does not have"
 		}
@@ -550,6 +553,10 @@ func (s *Server) adoptAsteriskGroup(ctx context.Context, tenant extensions.Tenan
 	s.asteriskMu.Lock()
 	defer s.asteriskMu.Unlock()
 	if err := s.checkSoundRefs(ctx, tenant.ID, stepSounds(steps)...); err != nil {
+		// A refused name is what the reason says; anything else is the database.
+		if !errors.Is(err, dialplan.ErrInvalid) {
+			s.log.Warn("check the sounds of an Asterisk route failed", zap.String("context", group.context), zap.String("extension", group.extension), zap.Error(err))
+		}
 		return dialplan.Route{}, false, "this route plays a sound EchoPBX cannot let it keep"
 	}
 	saved, err := s.extensions.SaveDialplanRoute(ctx, tenant.ID, dialplan.Route{Context: group.context, Extension: group.extension, Name: group.extension, Steps: steps})

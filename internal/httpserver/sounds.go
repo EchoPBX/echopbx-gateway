@@ -270,7 +270,7 @@ func (s *Server) soundUsers(ctx context.Context, tenantID, id string) ([]string,
 		return nil, sql.ErrNoRows
 	}
 	if ref := soundViewOf(list[i]).Ref; ref != "" {
-		return s.extensions.SoundUsers(ctx, ref)
+		return s.extensions.SoundUsers(ctx, tenantID, ref)
 	}
 	collections, err := s.extensions.ListCollections(ctx, tenantID)
 	if err != nil {

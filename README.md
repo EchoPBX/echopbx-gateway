@@ -227,6 +227,19 @@ post-logout URLs. Add `https://echopbx.mariopdev.com/v1/auth/callback` and the
 matching production post-logout URL to the client once that deployment route is
 active; do not broaden redirects to wildcards.
 
+## Sound library
+
+Apply `db/migrations/020_sounds.sql`. Uploaded prompts and hold music are
+stored in the application database; the `echopbx-sounds` program on the
+Asterisk machine fetches them from `/v1/sync/` (`make sounds-agent`,
+`packaging/sounds/install.sh`).
+
+- `ECHOPBX_SYNC_TOKEN` (YAML `sync.token`): the secret that program signs in
+  with, at least 32 bytes (`openssl rand -hex 32`). The gateway refuses to start
+  with a shorter one, and serves `/v1/sync/` only when it is set. It covers every
+  tenant's sounds: set the same value in `/etc/echopbx/sounds.env` on the
+  Asterisk machine and keep it out of Git and chat.
+
 ## Validate
 
 ```sh

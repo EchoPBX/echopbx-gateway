@@ -7,8 +7,10 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"errors"
+	"slices"
 	"testing"
 
+	"github.com/EchoPBX/echopbx-gateway/internal/dialplan"
 	"github.com/EchoPBX/echopbx-gateway/internal/sounds"
 )
 
@@ -183,5 +185,26 @@ func TestSoundQuota(t *testing.T) {
 	}
 	if err := d.repo.DeleteSound(ctx, a, seeded); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestSoundUsersAreThoseOfTheTenant(t *testing.T) {
+	d := newTestDB(t).migrate()
+	ctx := context.Background()
+	a := d.defaultTenantID()
+	b := d.otherTenant()
+	const ref = "echopbx/t001/abc"
+	for _, seed := range []struct{ tenant, flow, number, context, extension string }{
+		{a, "Sales", "600", "echopbx-internal", "200"},
+		{b, "Theirs", "601", "echopbx-t002-internal", "201"},
+	} {
+		mustExec(t, d.migrator, `INSERT INTO call_flows(tenant_id,name,number,graph) VALUES($1,$2,$3,jsonb_build_object('sound',$4::text))`, seed.tenant, seed.flow, seed.number, ref)
+		if _, err := d.repo.SaveDialplanRoute(ctx, seed.tenant, dialplan.Route{Context: seed.context, Extension: seed.extension, Steps: []dialplan.Step{{Kind: "playback", Media: ref}}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, err := d.repo.SoundUsers(ctx, a, ref)
+	if want := []string{"flow Sales", "route 200"}; err != nil || !slices.Equal(got, want) {
+		t.Fatalf("users = %v, err %v, want %v", got, err, want)
 	}
 }
