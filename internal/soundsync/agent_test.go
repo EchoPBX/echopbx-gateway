@@ -531,3 +531,71 @@ func TestRedirectsAreNotFollowed(t *testing.T) {
 		t.Errorf("err %v, followed %v", err, followed)
 	}
 }
+
+// A new set of tracks that cannot be fetched must not silence the class.
+func TestAFailedReplacementKeepsTheOldMusic(t *testing.T) {
+	r := newRig(t)
+	old := r.g.track(3, 1, "old")
+	r.g.set(nil, sounds.Class{Name: "echopbx-t001-m3", Files: []sounds.File{old}})
+	r.once(t)
+	conf, _ := os.ReadFile(r.conf())
+	next := r.g.track(3, 2, "new")
+	delete(r.g.data, next.ID)
+	r.g.set(nil, sounds.Class{Name: "echopbx-t001-m3", Files: []sounds.File{next}})
+	for range 2 {
+		if err := r.a.Once(context.Background()); err == nil {
+			t.Fatal("no error")
+		}
+		wantContent(t, r.track(old), "old")
+		wantContent(t, r.conf(), string(conf))
+		if got := r.g.report(t).MusicRevision; got != "" {
+			t.Errorf("revision = %q", got)
+		}
+	}
+	r.g.data[next.ID] = []byte("new")
+	r.once(t)
+	wantContent(t, r.track(next), "new")
+	wantGone(t, r.track(old))
+}
+
+func TestClassWithoutTracksIsRefused(t *testing.T) {
+	r := newRig(t)
+	m := r.g.track(3, 1, "one")
+	r.g.set(nil, sounds.Class{Name: "echopbx-t001-m3", Files: []sounds.File{m}})
+	r.once(t)
+	for _, files := range []string{``, `,"files":null`, `,"files":[]`} {
+		r.g.body = `{"prompts":[],"classes":[{"name":"echopbx-t001-m3"` + files + `}]}`
+		if err := r.a.Once(context.Background()); err == nil {
+			t.Errorf("accepted %q", files)
+		}
+		wantContent(t, r.track(m), "one")
+	}
+}
+
+func TestImplausibleSizeIsRefused(t *testing.T) {
+	r := newRig(t)
+	good := r.g.prompt(1, "hello")
+	r.g.set([]sounds.File{good})
+	r.once(t)
+	for _, size := range []int{0, -1, sounds.MaxUpload + 1} {
+		bad := r.g.prompt(2, "other")
+		bad.Bytes = size
+		r.g.set([]sounds.File{bad})
+		if err := r.a.Once(context.Background()); err == nil {
+			t.Errorf("accepted %d bytes", size)
+		}
+		wantContent(t, r.prompt(good), "hello")
+		wantGone(t, r.prompt(bad))
+	}
+}
+
+func TestDownloadIsCappedAtTheListedSize(t *testing.T) {
+	r := newRig(t)
+	p := r.g.prompt(1, "longer than listed")
+	p.Bytes = 6
+	r.g.set([]sounds.File{p})
+	if err := r.a.Once(context.Background()); err == nil {
+		t.Fatal("no error")
+	}
+	wantGone(t, r.prompt(p))
+}

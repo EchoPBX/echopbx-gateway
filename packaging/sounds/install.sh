@@ -68,11 +68,26 @@ fi
 chmod 0640 "$env_file"
 own "$env_file"
 
+# Both files are written aside and renamed into place, so that a full disk
+# leaves no half of either. cp -p keeps the mode and, run as root, the owner.
 if ! grep -qxF "$include" "$moh"; then
-	[ -f "$moh.bak-echopbx" ] || cp -p "$moh" "$moh.bak-echopbx"
+	backup="$moh.bak-echopbx"
+	target="$moh"
+	# A symlink stays one: the file it points to is replaced.
+	[ ! -L "$moh" ] || target="$(readlink -f "$moh")"
+	tmp=
+	trap 'rm -f ${tmp:+"$tmp"}' EXIT
+	if [ ! -f "$backup" ]; then
+		tmp="$(mktemp "$backup.XXXXXX")"
+		cp -p "$target" "$tmp"
+		mv -f "$tmp" "$backup"
+	fi
+	tmp="$(mktemp "$target.XXXXXX")"
+	cp -p "$target" "$tmp"
 	# A last line without a newline would swallow the include.
-	[ -z "$(tail -c 1 "$moh")" ] || echo >>"$moh"
-	printf '%s\n' "$include" >>"$moh"
+	[ -z "$(tail -c 1 "$tmp")" ] || echo >>"$tmp"
+	printf '%s\n' "$include" >>"$tmp"
+	mv -f "$tmp" "$target"
 fi
 
 if [ "${SKIP_SYSTEMD:-}" != 1 ]; then

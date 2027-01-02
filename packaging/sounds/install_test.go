@@ -126,3 +126,83 @@ func TestInstallScriptNeedsMusiconholdConf(t *testing.T) {
 		t.Errorf("wrote %v", entries)
 	}
 }
+
+// A write that fails half way, as on a full disk, leaves Asterisk's file and
+// its backup either whole or untouched.
+func TestInstallScriptWritesMusiconholdConfWhole(t *testing.T) {
+	original := "[default]\nmode=files\ndirectory=moh\n"
+	for name, fake := range map[string]string{
+		// Leaves a partial copy behind and fails.
+		"cp": `for dest; do :; done
+case "$dest" in *musiconhold.conf*) printf half >"$dest"; exit 1 ;; esac
+exec /bin/cp "$@"`,
+		// Fails to put the new file in place.
+		"mv": `for dest; do :; done
+case "$dest" in */musiconhold.conf) exit 1 ;; esac
+exec /bin/mv "$@"`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			dest, binary := setup(t)
+			moh := writeMOH(t, filepath.Join(dest, "etc/asterisk/musiconhold.conf"), original)
+			shims := t.TempDir()
+			if err := os.WriteFile(filepath.Join(shims, name), []byte("#!/bin/sh\n"+fake+"\n"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			path := os.Getenv("PATH")
+			t.Setenv("PATH", shims+":"+path)
+			if out, err := install(t, dest, binary); err == nil {
+				t.Fatalf("no failure:\n%s", out)
+			}
+			if got := read(t, moh); got != original {
+				t.Errorf("musiconhold.conf = %q", got)
+			}
+			t.Setenv("PATH", path)
+			if out, err := install(t, dest, binary); err != nil {
+				t.Fatalf("%v\n%s", err, out)
+			}
+			if got := read(t, moh+".bak-echopbx"); got != original {
+				t.Errorf("backup = %q", got)
+			}
+			if got := read(t, moh); got != original+include+"\n" {
+				t.Errorf("musiconhold.conf = %q", got)
+			}
+			if entries, _ := os.ReadDir(filepath.Dir(moh)); len(entries) != 2 {
+				t.Errorf("left behind: %v", entries)
+			}
+		})
+	}
+}
+
+func TestInstallScriptKeepsModeAndSymlink(t *testing.T) {
+	dest, binary := setup(t)
+	target := writeMOH(t, filepath.Join(dest, "etc/asterisk/real.conf"), "[default]\n")
+	if err := os.Chmod(target, 0o640); err != nil {
+		t.Fatal(err)
+	}
+	moh := filepath.Join(dest, "etc/asterisk/musiconhold.conf")
+	if err := os.Symlink(target, moh); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := install(t, dest, binary); err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	if info, err := os.Lstat(moh); err != nil || info.Mode()&os.ModeSymlink == 0 {
+		t.Errorf("the symlink is gone: %v", err)
+	}
+	if got := read(t, target); got != "[default]\n"+include+"\n" {
+		t.Errorf("target = %q", got)
+	}
+	wantMode(t, target, 0o640)
+	wantMode(t, moh+".bak-echopbx", 0o640)
+}
+
+func writeMOH(t *testing.T, path, content string) string {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}

@@ -1,6 +1,7 @@
 // Package soundsync mirrors the gateway's sounds onto the Asterisk machine. It
-// writes and deletes only under its two directories, and deletes only after a
-// complete, valid answer from the gateway.
+// writes and deletes only under its two directories, deletes only after a
+// complete, valid answer from the gateway, and keeps a class's old music until
+// at least one of its listed tracks is there.
 package soundsync
 
 import (
@@ -36,7 +37,6 @@ const (
 	tempPrefix       = ".tmp-"
 
 	maxManifest = 16 << 20
-	maxSound    = 32 << 20 // the gateway takes 600 s of 16 kHz audio, under 20 MB
 )
 
 var (
@@ -183,11 +183,16 @@ func (a *Agent) Once(ctx context.Context) error {
 	a.hashes = hashes
 
 	// The class file goes first, so that it never names a deleted directory.
-	if err := a.writeClasses(manifest.Classes, playable); err != nil {
+	if err := a.writeClasses(manifest.Classes); err != nil {
 		errs = append(errs, fmt.Errorf("class file: %w", err))
 		complete = false
 	}
-	errs = append(errs, a.deleteUnlisted(files)...)
+	// A class none of whose tracks could be had keeps what it has.
+	stranded := map[string]bool{}
+	for _, class := range manifest.Classes {
+		stranded[class.Name] = !playable[class.Name]
+	}
+	errs = append(errs, a.deleteUnlisted(files, stranded)...)
 
 	// The gateway has Asterisk reload once per revision. Sent early, a track
 	// that arrives later would never be loaded.
@@ -318,6 +323,9 @@ func check(m sounds.Manifest) error {
 		if !soundIDForm.MatchString(f.ID) || !hashForm.MatchString(f.SHA256) {
 			return fmt.Errorf("id or hash of %q", f.Path)
 		}
+		if f.Bytes <= 0 || f.Bytes > sounds.MaxUpload {
+			return fmt.Errorf("size %d of %q", f.Bytes, f.Path)
+		}
 		return nil
 	}
 	for _, f := range m.Prompts {
@@ -328,6 +336,11 @@ func check(m sounds.Manifest) error {
 	for _, class := range m.Classes {
 		if !className.MatchString(class.Name) {
 			return fmt.Errorf("class %q", class.Name)
+		}
+		// The gateway lists no class without tracks, and taking one would
+		// delete the class's music.
+		if len(class.Files) == 0 {
+			return fmt.Errorf("class %q has no files", class.Name)
 		}
 		for _, f := range class.Files {
 			if err := checkFile(f, className); err != nil {
@@ -352,8 +365,12 @@ func (a *Agent) download(ctx context.Context, f sounds.File, w io.Writer) error 
 		return fmt.Errorf("download: %s", res.Status)
 	}
 	sum := sha256.New()
-	if _, err := io.Copy(io.MultiWriter(w, sum), io.LimitReader(res.Body, maxSound)); err != nil {
+	n, err := io.Copy(io.MultiWriter(w, sum), io.LimitReader(res.Body, int64(f.Bytes)+1))
+	if err != nil {
 		return fmt.Errorf("download: %w", err)
+	}
+	if n > int64(f.Bytes) {
+		return fmt.Errorf("download: longer than the listed %d bytes", f.Bytes)
 	}
 	if hex.EncodeToString(sum.Sum(nil)) != f.SHA256 {
 		return errors.New("download: wrong hash")
@@ -361,10 +378,30 @@ func (a *Agent) download(ctx context.Context, f sounds.File, w io.Writer) error 
 	return nil
 }
 
-func (a *Agent) writeClasses(classes []sounds.Class, playable map[string]bool) error {
+// hasSounds says whether a class's directory holds sound files. When it cannot
+// be read the answer is yes, so that the class is not dropped.
+func (a *Agent) hasSounds(class string) bool {
+	dir := filepath.Join(a.cfg.StateDir, musicDir)
+	for _, d := range []string{dir, filepath.Join(dir, class)} {
+		if info, err := os.Lstat(d); errors.Is(err, fs.ErrNotExist) || (err == nil && !info.IsDir()) {
+			return false
+		}
+	}
+	entries, err := os.ReadDir(filepath.Join(dir, class))
+	for _, e := range entries {
+		if e.Type().IsRegular() && soundFileName.MatchString(e.Name()) {
+			return true
+		}
+	}
+	return err != nil && !errors.Is(err, fs.ErrNotExist)
+}
+
+// writeClasses gives a section to every listed class with something to play,
+// which may be its previous tracks.
+func (a *Agent) writeClasses(classes []sounds.Class) error {
 	var conf bytes.Buffer
 	for _, class := range classes {
-		if playable[class.Name] {
+		if a.hasSounds(class.Name) {
 			fmt.Fprintf(&conf, "[%s]\nmode=files\ndirectory=%s\n", class.Name, filepath.Join(a.cfg.ConfStateDir, musicDir, class.Name))
 		}
 	}
@@ -454,8 +491,9 @@ func mkdirAll(dir string) error {
 }
 
 // deleteUnlisted removes temporary files and sounds the manifest no longer
-// lists. Other files stay, and symlinked directories are not entered.
-func (a *Agent) deleteUnlisted(files []listed) []error {
+// lists. Other files stay, and symlinked directories are not entered, nor are
+// those of the spared classes.
+func (a *Agent) deleteUnlisted(files []listed, spared map[string]bool) []error {
 	keep := map[string]bool{}
 	for _, f := range files {
 		keep[f.diskPath()] = true
@@ -483,7 +521,7 @@ func (a *Agent) deleteUnlisted(files []listed) []error {
 	// cleanEach does so in the real directories of dir with matching names.
 	cleanEach := func(dir string, names *regexp.Regexp) {
 		for _, e := range read(dir) {
-			if e.IsDir() && names.MatchString(e.Name()) {
+			if e.IsDir() && names.MatchString(e.Name()) && !spared[e.Name()] {
 				clean(filepath.Join(dir, e.Name()), true)
 			}
 		}
