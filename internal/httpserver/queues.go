@@ -258,6 +258,10 @@ func (s *Server) saveQueue(w http.ResponseWriter, r *http.Request) {
 func (s *Server) storeQueue(w http.ResponseWriter, r *http.Request, tenant extensions.Tenant, q queue.Config, allowed *[]string) (queue.Config, string, bool) {
 	s.asteriskMu.Lock()
 	defer s.asteriskMu.Unlock()
+	if err := s.checkMusicClass(r.Context(), tenant.ID, q.Music); err != nil {
+		s.writeQueueError(w, err)
+		return queue.Config{}, "", false
+	}
 	// Checked first, so that a refused member leaves nothing half saved.
 	if allowed != nil {
 		for _, extensionID := range *allowed {
@@ -489,6 +493,8 @@ func (s *Server) setMyQueue(w http.ResponseWriter, r *http.Request) {
 func (s *Server) writeQueueError(w http.ResponseWriter, err error) {
 	var pqErr *pq.Error
 	switch {
+	case errors.Is(err, dialplan.ErrInvalid):
+		http.Error(w, strings.TrimPrefix(err.Error(), dialplan.ErrInvalid.Error()+": "), http.StatusBadRequest)
 	case errors.Is(err, sql.ErrNoRows), errors.Is(err, queue.ErrNotMember):
 		http.Error(w, "queue or member not found", http.StatusNotFound)
 	case errors.As(err, &pqErr) && pqErr.Constraint == "queues_tenant_number_unique":

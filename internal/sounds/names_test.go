@@ -41,3 +41,12 @@ func TestPromptIDIsSanitised(t *testing.T) {
 		t.Errorf("PromptName uppercase = %q, want %q", got, want)
 	}
 }
+
+// Asterisk finds a music class whatever its case.
+func TestReservedIgnoresCase(t *testing.T) {
+	for _, name := range []string{"ECHOPBX-t001-m3", "EchoPBX-T001-M3", "ECHOPBX/t001/abc"} {
+		if !Reserved(name) {
+			t.Errorf("Reserved(%q) = false", name)
+		}
+	}
+}

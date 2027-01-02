@@ -31,8 +31,10 @@ func ClassName(tenant, key int) string {
 }
 
 // Reserved reports whether a name belongs to EchoPBX and must not be
-// created or changed by users.
+// created or changed by users. Case is ignored, as Asterisk ignores it when it
+// looks up a music class.
 func Reserved(name string) bool {
+	name = strings.ToLower(name)
 	return strings.HasPrefix(name, promptPrefix) || strings.HasPrefix(name, classPrefix)
 }
 

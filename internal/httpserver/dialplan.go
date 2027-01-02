@@ -237,6 +237,10 @@ func (s *Server) saveDialplanRoute(w http.ResponseWriter, r *http.Request) {
 	}
 	s.asteriskMu.Lock()
 	defer s.asteriskMu.Unlock()
+	if err := s.checkSoundRefs(r.Context(), tenant.ID, stepSounds(route.Steps)...); err != nil {
+		s.writeDialplanError(w, err)
+		return
+	}
 	if contextName == s.linePhoneContext(tenant) {
 		if _, found, err := s.extensions.FlowByNumber(r.Context(), tenant.ID, extension); err != nil {
 			s.writeDialplanError(w, err)
@@ -543,6 +547,11 @@ func (s *Server) adoptAsteriskGroup(ctx context.Context, tenant extensions.Tenan
 			return dialplan.Route{}, false, "this route rings an extension EchoPBX does not have"
 		}
 	}
+	s.asteriskMu.Lock()
+	defer s.asteriskMu.Unlock()
+	if err := s.checkSoundRefs(ctx, tenant.ID, stepSounds(steps)...); err != nil {
+		return dialplan.Route{}, false, "this route plays a sound EchoPBX cannot let it keep"
+	}
 	saved, err := s.extensions.SaveDialplanRoute(ctx, tenant.ID, dialplan.Route{Context: group.context, Extension: group.extension, Name: group.extension, Steps: steps})
 	if err != nil {
 		s.log.Warn("adopt Asterisk dialplan route failed", zap.String("context", group.context), zap.String("extension", group.extension), zap.Error(err))
@@ -589,6 +598,15 @@ func importAsteriskGroup(group asteriskGroup) ([]dialplan.Step, string, bool) {
 		return nil, "this Asterisk route cannot be edited here", false
 	}
 	return steps, "", true
+}
+
+// stepSounds are the sound names a route's steps carry.
+func stepSounds(steps []dialplan.Step) []string {
+	names := make([]string, len(steps))
+	for i, step := range steps {
+		names[i] = step.Media
+	}
+	return names
 }
 
 // publishDialplan writes a route, ringing every device of each extension it

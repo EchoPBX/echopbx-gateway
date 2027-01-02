@@ -1,16 +1,20 @@
 package httpserver
 
 import (
+	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/EchoPBX/echopbx-gateway/internal/dialplan"
 	"github.com/EchoPBX/echopbx-gateway/internal/extensions"
 	"github.com/EchoPBX/echopbx-gateway/internal/sounds"
 	"github.com/lib/pq"
@@ -190,11 +194,122 @@ func (s *Server) renameSound(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, soundViewOf(saved))
 }
 
+// checkSoundRefs refuses a sound name that could reach another tenant's audio:
+// one with "..", or one of EchoPBX's own that is not a prompt of this tenant.
+// Other names are Asterisk's. The caller holds asteriskMu until what names the
+// sounds is saved, so that none of them is deleted in between.
+func (s *Server) checkSoundRefs(ctx context.Context, tenantID string, names ...string) error {
+	var own map[string]bool
+	for _, name := range names {
+		if strings.Contains(name, "..") {
+			return fmt.Errorf(`%w: a sound name cannot contain ".."`, dialplan.ErrInvalid)
+		}
+		if !sounds.Reserved(name) {
+			continue
+		}
+		if own == nil {
+			list, err := s.extensions.ListSounds(ctx, tenantID)
+			if err != nil {
+				return err
+			}
+			own = map[string]bool{}
+			for _, sound := range list {
+				if ref := soundViewOf(sound).Ref; ref != "" {
+					own[ref] = true
+				}
+			}
+		}
+		if !own[name] {
+			return fmt.Errorf("%w: the sound %s is not in your library; choose another", dialplan.ErrInvalid, name)
+		}
+	}
+	return nil
+}
+
+// checkMusicClass refuses a class of EchoPBX's own that is not a collection of
+// this tenant with at least one track. The caller holds asteriskMu.
+func (s *Server) checkMusicClass(ctx context.Context, tenantID, class string) error {
+	if !sounds.Reserved(class) {
+		return nil
+	}
+	list, err := s.extensions.ListCollections(ctx, tenantID)
+	if err != nil {
+		return err
+	}
+	for _, c := range list {
+		if collectionViewOf(c).Class == class && c.Tracks > 0 {
+			return nil
+		}
+	}
+	return fmt.Errorf("%w: the music %s is not a collection of yours with a track; choose another", dialplan.ErrInvalid, class)
+}
+
+// refuseUsed answers when something still uses what is to be deleted.
+func (s *Server) refuseUsed(w http.ResponseWriter, users []string, err error) bool {
+	switch {
+	case err != nil:
+		s.writeSoundError(w, err)
+	case len(users) > 0:
+		http.Error(w, "in use by "+strings.Join(users, ", ")+"; change that first", http.StatusConflict)
+	default:
+		return false
+	}
+	return true
+}
+
+// soundUsers names what would break without the sound: a prompt is played by
+// name, and a collection in use needs its last track. A sound that is not found
+// is sql.ErrNoRows, so that no way of writing an ID skips the check.
+func (s *Server) soundUsers(ctx context.Context, tenantID, id string) ([]string, error) {
+	list, err := s.extensions.ListSounds(ctx, tenantID)
+	if err != nil {
+		return nil, err
+	}
+	i := slices.IndexFunc(list, func(sound extensions.Sound) bool { return strings.EqualFold(sound.ID, id) })
+	if i < 0 {
+		return nil, sql.ErrNoRows
+	}
+	if ref := soundViewOf(list[i]).Ref; ref != "" {
+		return s.extensions.SoundUsers(ctx, ref)
+	}
+	collections, err := s.extensions.ListCollections(ctx, tenantID)
+	if err != nil {
+		return nil, err
+	}
+	for _, c := range collections {
+		if c.ID == list[i].CollectionID && c.Tracks <= 1 {
+			return s.extensions.MusicUsers(ctx, tenantID, c.ID, collectionViewOf(c).Class)
+		}
+	}
+	return nil, nil
+}
+
+func (s *Server) collectionUsers(ctx context.Context, tenantID, id string) ([]string, error) {
+	list, err := s.extensions.ListCollections(ctx, tenantID)
+	if err != nil {
+		return nil, err
+	}
+	for _, c := range list {
+		if strings.EqualFold(c.ID, id) {
+			return s.extensions.MusicUsers(ctx, tenantID, c.ID, collectionViewOf(c).Class)
+		}
+	}
+	return nil, sql.ErrNoRows
+}
+
 func (s *Server) deleteSound(w http.ResponseWriter, r *http.Request) {
 	if !s.mayChangeSounds(w, r) {
 		return
 	}
-	if err := s.extensions.DeleteSound(r.Context(), requestTenant(r).Tenant.ID, chiURLParam(r, "soundID")); err != nil {
+	tenantID, id := requestTenant(r).Tenant.ID, chiURLParam(r, "soundID")
+	// Held so that nothing is saved with the sound between the check and the delete.
+	s.asteriskMu.Lock()
+	defer s.asteriskMu.Unlock()
+	users, err := s.soundUsers(r.Context(), tenantID, id)
+	if s.refuseUsed(w, users, err) {
+		return
+	}
+	if err := s.extensions.DeleteSound(r.Context(), tenantID, id); err != nil {
 		s.writeSoundError(w, err)
 		return
 	}
@@ -261,7 +376,14 @@ func (s *Server) deleteCollection(w http.ResponseWriter, r *http.Request) {
 	if !s.mayChangeSounds(w, r) {
 		return
 	}
-	if err := s.extensions.DeleteCollection(r.Context(), requestTenant(r).Tenant.ID, chiURLParam(r, "collectionID")); err != nil {
+	tenantID, id := requestTenant(r).Tenant.ID, chiURLParam(r, "collectionID")
+	s.asteriskMu.Lock()
+	defer s.asteriskMu.Unlock()
+	users, err := s.collectionUsers(r.Context(), tenantID, id)
+	if s.refuseUsed(w, users, err) {
+		return
+	}
+	if err := s.extensions.DeleteCollection(r.Context(), tenantID, id); err != nil {
 		s.writeSoundError(w, err)
 		return
 	}

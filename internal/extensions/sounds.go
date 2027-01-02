@@ -201,3 +201,37 @@ func (r *Repository) DeleteCollection(ctx context.Context, tenantID, id string) 
 	}
 	return requireRow(result)
 }
+
+// SoundUsers names the flows and Advanced dialplan routes that play a prompt,
+// e.g. "flow Sales" and "route 200". A prompt's name is unique, so finding it in
+// a flow's graph is exact.
+func (r *Repository) SoundUsers(ctx context.Context, ref string) ([]string, error) {
+	return r.labels(ctx, `SELECT 'flow '||name AS label FROM call_flows WHERE strpos(graph::text,$1)>0
+		UNION SELECT 'route '||r.extension FROM dialplan_routes r JOIN dialplan_steps s ON s.route_id=r.id WHERE s.config->>'media'=$1
+		ORDER BY label`, ref)
+}
+
+// MusicUsers names the queues and the phone setting that use a tenant's
+// collection, whose class is class.
+func (r *Repository) MusicUsers(ctx context.Context, tenantID, collectionID, class string) ([]string, error) {
+	return r.labels(ctx, `SELECT 'queue '||name AS label FROM queues WHERE tenant_id=$1::uuid AND lower(music)=lower($3)
+		UNION ALL SELECT 'phone hold music' FROM tenant_hold_music WHERE tenant_id=$1::uuid AND collection_id=$2::uuid
+		ORDER BY label`, tenantID, collectionID, class)
+}
+
+func (r *Repository) labels(ctx context.Context, query string, args ...any) ([]string, error) {
+	rows, err := r.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var label string
+		if err := rows.Scan(&label); err != nil {
+			return nil, err
+		}
+		out = append(out, label)
+	}
+	return out, rows.Err()
+}

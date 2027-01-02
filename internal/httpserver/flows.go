@@ -120,6 +120,14 @@ func (s *Server) saveFlow(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	var named []string
+	for _, node := range flow.Graph.Nodes {
+		named = append(named, node.Sound, node.InvalidSound)
+	}
+	if err := s.checkSoundRefs(r.Context(), tenant.ID, named...); err != nil {
+		s.writeFlowError(w, err)
+		return
+	}
 	queues, err := s.extensions.ListQueues(r.Context(), tenant.ID)
 	if err != nil {
 		s.writeFlowError(w, err)
