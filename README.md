@@ -232,7 +232,8 @@ active; do not broaden redirects to wildcards.
 Apply `db/migrations/020_sounds.sql`. Uploaded prompts and hold music are
 stored in the application database; the `echopbx-sounds` program on the
 Asterisk machine fetches them from `/v1/sync/` (`make sounds-agent`,
-`packaging/sounds/install.sh`).
+`packaging/sounds/install.sh`). Installing it is described in
+[packaging/sounds/README.md](packaging/sounds/README.md).
 
 - `ECHOPBX_SYNC_TOKEN` (YAML `sync.token`): the secret that program signs in
   with, at least 32 bytes (`openssl rand -hex 32`). The gateway refuses to start

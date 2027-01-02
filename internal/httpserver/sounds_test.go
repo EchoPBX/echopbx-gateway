@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/EchoPBX/echopbx-gateway/internal/config"
 	"github.com/EchoPBX/echopbx-gateway/internal/sounds"
 )
 
@@ -63,6 +64,15 @@ func (w *contextWorld) addCollection(who person, tenantID, name string) collecti
 	return decodeBody[collectionView](w, w.want(201, who, "POST", "/v1/music", tenantID, `{"name":"`+name+`"}`))
 }
 
+// The console says how to set the sync up, which starts with the token when there is none.
+func TestSoundListSaysWhetherSyncIsConfigured(t *testing.T) {
+	w := queueWorld(t)
+	w.srv.cfg.Sync.Token = strings.Repeat("s", config.MinSyncToken)
+	if list := w.want(200, w.alice, "GET", "/v1/sounds", w.a, ""); !strings.Contains(list, `"configured":true`) {
+		t.Errorf("list: %s", list)
+	}
+}
+
 func TestUploadAndPlayBack(t *testing.T) {
 	w := queueWorld(t)
 	raw := testWAV(24000)
@@ -81,7 +91,7 @@ func TestUploadAndPlayBack(t *testing.T) {
 	}
 
 	list := w.want(200, w.alice, "GET", "/v1/sounds", w.a, "")
-	if !strings.Contains(list, s.ID) || !strings.Contains(list, `"sync":{"connected":false}`) {
+	if !strings.Contains(list, s.ID) || !strings.Contains(list, `"sync":{"connected":false,"configured":false}`) {
 		t.Errorf("list: %s", list)
 	}
 

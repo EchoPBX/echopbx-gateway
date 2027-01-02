@@ -14,6 +14,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/EchoPBX/echopbx-gateway/internal/config"
 	"github.com/EchoPBX/echopbx-gateway/internal/dialplan"
 	"github.com/EchoPBX/echopbx-gateway/internal/extensions"
 	"github.com/EchoPBX/echopbx-gateway/internal/sounds"
@@ -42,6 +43,8 @@ type collectionView struct {
 
 type soundSync struct {
 	Connected bool `json:"connected"`
+	// Configured says the gateway has the token the sync program signs in with.
+	Configured bool `json:"configured"`
 }
 
 // soundViewOf leaves Ready false; see readySoundView.
@@ -132,7 +135,10 @@ func (s *Server) listSounds(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, struct {
 		Sounds []soundView `json:"sounds"`
 		Sync   soundSync   `json:"sync"`
-	}{Sounds: out, Sync: soundSync{Connected: s.syncConnected()}})
+	}{Sounds: out, Sync: soundSync{
+		Connected:  s.syncConnected(),
+		Configured: len(s.cfg.Sync.Token) >= config.MinSyncToken,
+	}})
 }
 
 func (s *Server) addSound(w http.ResponseWriter, r *http.Request) {
